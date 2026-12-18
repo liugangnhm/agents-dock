@@ -1,0 +1,152 @@
+import type React from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FolderOpen,
+  Play,
+  Terminal,
+} from 'lucide-react';
+import {
+  AGENT_LABELS,
+  STATE_LABELS,
+  formatRelativeTime,
+  type SessionItem,
+} from '../types';
+
+interface Props {
+  item: SessionItem;
+  isChild?: boolean;
+  hasChildren?: boolean;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  onJump: (item: SessionItem) => void;
+  onMarkRead: (item: SessionItem) => void;
+  onOpenDir: (item: SessionItem) => void;
+  onCopyId: (item: SessionItem) => void;
+  onResumeTerminal: (item: SessionItem) => void;
+  onLaunchApp: (item: SessionItem) => void;
+  onContextMenu: (e: React.MouseEvent, item: SessionItem) => void;
+}
+
+export function SessionRow({
+  item,
+  isChild = false,
+  hasChildren = false,
+  collapsed = false,
+  onToggleCollapse,
+  onJump,
+  onMarkRead,
+  onOpenDir,
+  onCopyId,
+  onResumeTerminal,
+  onLaunchApp,
+  onContextMenu,
+}: Props) {
+  const stop = (e: React.MouseEvent) => e.stopPropagation();
+
+  return (
+    <div
+      className={`session-row state-${item.state}${isChild ? ' child' : ''}${
+        !item.appRunning ? ' offline' : ''
+      }`}
+      onClick={() => onJump(item)}
+      onContextMenu={(e) => onContextMenu(e, item)}
+      title={item.workspace ? `${item.title}\n${item.workspace}` : item.title}
+    >
+      {!isChild && hasChildren ? (
+        <button
+          type="button"
+          className="twisty-btn"
+          onClick={(e) => {
+            stop(e);
+            onToggleCollapse?.();
+          }}
+          title={collapsed ? '展开子 Agent' : '收起子 Agent'}
+        >
+          {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+        </button>
+      ) : (
+        <span className="twisty-spacer" />
+      )}
+
+      <span className={`dot dot-${item.state}`} />
+
+      {!isChild && <span className={`agent-badge ${item.agent}`}>{AGENT_LABELS[item.agent]}</span>}
+
+      <div className="row-main">
+        <div className="row-top">
+          <span className="row-title">{item.title}</span>
+          {!isChild && item.subagentCount > 0 && (
+            <span className="row-time">·{item.subagentCount}子</span>
+          )}
+        </div>
+        <div className="row-sub">
+          {item.projectName && <span className="row-project">{item.projectName}</span>}
+          {item.stateDetail && <span className="row-detail">{item.stateDetail}</span>}
+        </div>
+      </div>
+
+      <div className="row-right">
+        <div className="row-meta-idle" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span className={`row-state-tag ${item.state}`}>{STATE_LABELS[item.state]}</span>
+          {item.updatedAt > 0 && (
+            <span className="row-time">{formatRelativeTime(item.updatedAt)}</span>
+          )}
+        </div>
+
+        <div className="row-hover-actions" onClick={stop}>
+          {!item.appRunning && (
+            <button
+              type="button"
+              className="icon-btn sm"
+              title="启动目标应用"
+              onClick={() => onLaunchApp(item)}
+            >
+              <Play size={12} />
+            </button>
+          )}
+          {item.state === 'done' && (
+            <button
+              type="button"
+              className="icon-btn sm"
+              title="标记已读"
+              onClick={() => onMarkRead(item)}
+            >
+              <Check size={12} />
+            </button>
+          )}
+          {item.workspace && (
+            <button
+              type="button"
+              className="icon-btn sm"
+              title="打开项目目录"
+              onClick={() => onOpenDir(item)}
+            >
+              <FolderOpen size={12} />
+            </button>
+          )}
+          {item.agent === 'antigravity' && !isChild && (
+            <button
+              type="button"
+              className="icon-btn sm"
+              title="在终端用 agy -r 续接"
+              onClick={() => onResumeTerminal(item)}
+            >
+              <Terminal size={12} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn sm"
+            title="复制会话 ID"
+            onClick={() => onCopyId(item)}
+          >
+            <Copy size={12} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

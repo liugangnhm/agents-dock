@@ -1,0 +1,5 @@
+# dsh-agents-dock-bridge bundle patch
+# Mounts the silent host+client bridge into DSH Desktop/Web profiles without rendering any sidebar UI.
+- insert:
+    - id: agents-dock-bridge
+      name: dsh-agents-dock-bridge

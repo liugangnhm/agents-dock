@@ -1,0 +1,183 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Antigravity,
+    Dsh,
+    // Reserved for Phase 2 terminal adapters:
+    ClaudeCode,
+    Codex,
+    Kimi,
+    Terminal,
+}
+
+impl AgentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::Kimi => "kimi",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Dsh => "DSH",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Kimi => "Kimi",
+            Self::Terminal => "Terminal",
+        }
+    }
+
+    pub fn exe_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("Antigravity.exe"),
+            Self::Dsh => Some("DeepSeek Harness.exe"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Attention,
+    Error,
+    Running,
+    Done,
+    Idle,
+}
+
+impl SessionState {
+    pub fn priority_rank(&self) -> u8 {
+        match self {
+            Self::Attention => 0,
+            Self::Error => 1,
+            Self::Running => 2,
+            Self::Done => 3,
+            Self::Idle => 4,
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Attention => "待处理",
+            Self::Error => "异常",
+            Self::Running => "运行中",
+            Self::Done => "已完成",
+            Self::Idle => "空闲",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionItem {
+    pub uid: String,
+    pub agent: AgentKind,
+    pub session_id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub workspace: String,
+    pub project_name: String,
+    pub state: SessionState,
+    pub state_detail: Option<String>,
+    pub updated_at: i64,
+    pub can_jump_exact: bool,
+    pub app_running: bool,
+    pub step_count: Option<i64>,
+    pub subagent_count: usize,
+    pub active_subagent_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateCounts {
+    pub attention: usize,
+    pub error: usize,
+    pub running: usize,
+    pub done: usize,
+    pub idle: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpOutcome {
+    pub ok: bool,
+    pub tier: String,
+    pub verified: bool,
+    pub elapsed_ms: u64,
+    pub message: String,
+    pub app_not_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeDiagnostics {
+    pub loopback_port: u16,
+    pub dsh_app_running: bool,
+    pub dsh_bridge_connected: bool,
+    pub dsh_client_count: usize,
+    pub dsh_last_snapshot_at: i64,
+    pub dsh_plugin_install_cmd: String,
+    pub antigravity_app_running: bool,
+    pub antigravity_db_found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertEvent {
+    pub id: String,
+    pub uid: String,
+    pub agent: AgentKind,
+    pub session_id: String,
+    pub title: String,
+    pub state: SessionState,
+    pub message: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockSnapshot {
+    pub sessions: Vec<SessionItem>,
+    pub counts: StateCounts,
+    pub diagnostics: BridgeDiagnostics,
+    pub generated_at: i64,
+    pub last_alert: Option<AlertEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockSettings {
+    pub theme: String,
+    pub global_hotkey: String,
+    pub notifications_enabled: bool,
+    pub autostart_enabled: bool,
+    pub auto_collapse_after_jump: bool,
+    pub pinned_expanded: bool,
+    pub always_on_top: bool,
+    pub window_mode: String,
+}
+
+impl Default for DockSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            global_hotkey: "Alt+Shift+D".to_string(),
+            notifications_enabled: true,
+            autostart_enabled: false,
+            auto_collapse_after_jump: true,
+            pinned_expanded: false,
+            always_on_top: true,
+            window_mode: "panel".to_string(),
+        }
+    }
+}

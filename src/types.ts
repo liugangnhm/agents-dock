@@ -1,0 +1,106 @@
+export type AgentKind = 'antigravity' | 'dsh' | 'claude_code' | 'codex' | 'kimi' | 'terminal';
+
+export type SessionState = 'attention' | 'error' | 'running' | 'done' | 'idle';
+
+export interface SessionItem {
+  uid: string;
+  agent: AgentKind;
+  sessionId: string;
+  parentId: string | null;
+  title: string;
+  workspace: string;
+  projectName: string;
+  state: SessionState;
+  stateDetail: string | null;
+  updatedAt: number;
+  canJumpExact: boolean;
+  appRunning: boolean;
+  stepCount: number | null;
+  subagentCount: number;
+  activeSubagentCount: number;
+}
+
+export interface StateCounts {
+  attention: number;
+  error: number;
+  running: number;
+  done: number;
+  idle: number;
+  total: number;
+}
+
+export interface BridgeDiagnostics {
+  loopbackPort: number;
+  dshAppRunning: boolean;
+  dshBridgeConnected: boolean;
+  dshClientCount: number;
+  dshLastSnapshotAt: number;
+  dshPluginInstallCmd: string;
+  antigravityAppRunning: boolean;
+  antigravityDbFound: boolean;
+}
+
+export interface AlertEvent {
+  id: string;
+  uid: string;
+  agent: AgentKind;
+  sessionId: string;
+  title: string;
+  state: SessionState;
+  message: string;
+  createdAt: number;
+}
+
+export interface DockSnapshot {
+  sessions: SessionItem[];
+  counts: StateCounts;
+  diagnostics: BridgeDiagnostics;
+  generatedAt: number;
+  lastAlert: AlertEvent | null;
+}
+
+export interface JumpOutcome {
+  ok: boolean;
+  tier: string;
+  verified: boolean;
+  elapsedMs: number;
+  message: string;
+  appNotRunning: boolean;
+}
+
+export interface DockSettings {
+  theme: 'dark' | 'light' | 'system' | string;
+  globalHotkey: string;
+  notificationsEnabled: boolean;
+  autostartEnabled: boolean;
+  autoCollapseAfterJump: boolean;
+  pinnedExpanded: boolean;
+  alwaysOnTop: boolean;
+  windowMode: 'capsule' | 'panel' | string;
+}
+
+export const STATE_LABELS: Record<SessionState, string> = {
+  attention: '待处理',
+  error: '异常',
+  running: '运行中',
+  done: '已完成',
+  idle: '空闲',
+};
+
+export const AGENT_LABELS: Record<AgentKind, string> = {
+  antigravity: 'AGY',
+  dsh: 'DSH',
+  claude_code: 'CC',
+  codex: 'Codex',
+  kimi: 'Kimi',
+  terminal: 'Term',
+};
+
+export function formatRelativeTime(tsMs: number): string {
+  if (!tsMs || tsMs <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
