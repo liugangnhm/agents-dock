@@ -16,11 +16,21 @@ use crate::win32::window::find_app_windows;
 
 const MAX_RECENT_ROOTS: usize = 40;
 const UNREAD_TIME_TOLERANCE_MS: i64 = 2_000;
+const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Default)]
 struct TranscriptHint {
+    last_type: String,
     last_status: String,
-    last_tools: Vec<String>,
+    /// Tool names emitted by the latest turn's PLANNER_RESPONSE (when no newer turn boundary exists).
+    active_turn_tools: Vec<String>,
+    /// Number of GENERIC tool-result entries appearing after that latest PLANNER_RESPONSE.
+    after_generic_count: usize,
+    /// True if any entry in the active turn carries a WAITING status.
+    any_waiting_status: bool,
+    /// True if an interactive user-prompt tool (e.g. ask_question) from the latest PLANNER_RESPONSE
+    /// has not yet received its result entry.
+    waiting_user_question: bool,
 }
 
 #[derive(Debug, Default)]
@@ -217,6 +227,31 @@ impl AntigravityAdapter {
                 .count();
             let total_kids = kids.len();
 
+            // Pre-classify active child sub-agents so any child awaiting user input bubbles up to its parent.
+            let mut child_states: Vec<(SessionState, Option<String>)> =
+                Vec::with_capacity(kids.len());
+            let mut attention_kids = 0usize;
+            for k in &kids {
+                let k_busy = k.status != "CASCADE_RUN_STATUS_IDLE" || k.nfi;
+                let (k_state, k_detail) = if k.killed {
+                    (SessionState::Error, Some("已中止".to_string()))
+                } else if k_busy {
+                    let k_hint = inspect_transcript_tail(&k.id);
+                    if k.status.to_ascii_uppercase().contains("WAITING")
+                        || k_hint.any_waiting_status
+                        || k_hint.waiting_user_question
+                    {
+                        attention_kids += 1;
+                        (SessionState::Attention, Some("子代理等待确认".to_string()))
+                    } else {
+                        (SessionState::Running, Some("子代理执行中".to_string()))
+                    }
+                } else {
+                    (SessionState::Idle, None)
+                };
+                child_states.push((k_state, k_detail));
+            }
+
             latest_modified.insert(row.id.clone(), row.modified_ms);
 
             let ann = read_conversation_annotation(&row.id);
@@ -252,6 +287,7 @@ impl AntigravityAdapter {
                 row.nfi,
                 row.killed,
                 active_kids,
+                attention_kids,
                 is_unread,
                 ann.marked_as_unread,
             );
@@ -287,18 +323,13 @@ impl AntigravityAdapter {
             });
 
             // Include child sub-agents (active ones always, plus recent completed ones up to 5)
-            for (idx, k) in kids.into_iter().enumerate() {
+            for (idx, (k, (k_state, k_detail))) in
+                kids.into_iter().zip(child_states.into_iter()).enumerate()
+            {
                 let k_busy = k.status != "CASCADE_RUN_STATUS_IDLE" || k.nfi;
                 if !k_busy && idx >= 4 {
                     continue;
                 }
-                let (k_state, k_detail) = if k.killed {
-                    (SessionState::Error, Some("已中止".to_string()))
-                } else if k_busy {
-                    (SessionState::Running, Some("子代理执行中".to_string()))
-                } else {
-                    (SessionState::Idle, None)
-                };
                 let k_title = if k.title.trim().is_empty() {
                     format!("子任务 {}", &k.id[..k.id.len().min(6)])
                 } else {
@@ -397,28 +428,71 @@ impl AntigravityAdapter {
     }
 }
 
+fn is_interactive_user_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "ask_question" | "ask_user_question" | "request_user_input" | "confirm_action"
+    )
+}
+
 fn classify_antigravity_row(
     conv_id: &str,
     db_status: &str,
     nfi: bool,
     killed: bool,
     active_kids: usize,
+    attention_kids: usize,
     is_unread_done: bool,
     explicitly_marked_unread: bool,
+) -> (SessionState, Option<String>) {
+    let is_running = db_status != "CASCADE_RUN_STATUS_IDLE";
+    let hint = if !killed && (is_running || nfi || active_kids > 0) {
+        inspect_transcript_tail(conv_id)
+    } else {
+        TranscriptHint::default()
+    };
+    classify_antigravity_with_hint(
+        db_status,
+        nfi,
+        killed,
+        active_kids,
+        attention_kids,
+        is_unread_done,
+        explicitly_marked_unread,
+        &hint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_antigravity_with_hint(
+    db_status: &str,
+    nfi: bool,
+    killed: bool,
+    active_kids: usize,
+    attention_kids: usize,
+    is_unread_done: bool,
+    explicitly_marked_unread: bool,
+    hint: &TranscriptHint,
 ) -> (SessionState, Option<String>) {
     if killed {
         return (SessionState::Error, Some("已中止".to_string()));
     }
     let is_running = db_status != "CASCADE_RUN_STATUS_IDLE";
     if is_running || nfi || active_kids > 0 {
-        let hint = inspect_transcript_tail(conv_id);
         let st_upper = db_status.to_ascii_uppercase();
         let tr_upper = hint.last_status.to_ascii_uppercase();
         if st_upper.contains("WAITING")
             || tr_upper.contains("WAITING")
-            || (hint.last_tools.iter().any(|t| t == "ask_question") && tr_upper != "DONE")
+            || hint.any_waiting_status
+            || hint.waiting_user_question
         {
             return (SessionState::Attention, Some("等待你回答问题".to_string()));
+        }
+        if attention_kids > 0 {
+            return (
+                SessionState::Attention,
+                Some("子任务等待你确认".to_string()),
+            );
         }
         if !is_running && active_kids > 0 {
             return (
@@ -426,8 +500,23 @@ fn classify_antigravity_row(
                 Some(format!("{active_kids} 个子任务运行中")),
             );
         }
-        if let Some(tool) = hint.last_tools.last() {
-            return (SessionState::Running, Some(format!("执行中 · {tool}")));
+        if hint.after_generic_count < hint.active_turn_tools.len() {
+            if let Some(tool) = hint
+                .active_turn_tools
+                .get(hint.after_generic_count)
+                .or_else(|| hint.active_turn_tools.last())
+            {
+                return (SessionState::Running, Some(format!("执行中 · {tool}")));
+            }
+        }
+        let last_type_upper = hint.last_type.to_ascii_uppercase();
+        if !hint.active_turn_tools.is_empty()
+            || matches!(
+                last_type_upper.as_str(),
+                "GENERIC" | "USER_INPUT" | "SYSTEM_MESSAGE"
+            )
+        {
+            return (SessionState::Running, Some("思考中".to_string()));
         }
         return (SessionState::Running, Some("运行中".to_string()));
     }
@@ -541,7 +630,6 @@ fn extract_pb_string(s: &str, key: &str) -> Option<String> {
 }
 
 fn inspect_transcript_tail(conv_id: &str) -> TranscriptHint {
-    let mut hint = TranscriptHint::default();
     let path = AntigravityAdapter::base_dir()
         .join("brain")
         .join(conv_id)
@@ -549,20 +637,36 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptHint {
         .join("logs")
         .join("transcript.jsonl");
     let Ok(mut file) = File::open(&path) else {
-        return hint;
+        return TranscriptHint::default();
     };
     let Ok(meta) = file.metadata() else {
-        return hint;
+        return TranscriptHint::default();
     };
     let len = meta.len();
-    let seek_to = len.saturating_sub(32 * 1024);
+    let seek_to = len.saturating_sub(TRANSCRIPT_TAIL_BYTES);
     if file.seek(SeekFrom::Start(seek_to)).is_err() {
-        return hint;
+        return TranscriptHint::default();
     }
-    let mut buf = String::new();
-    let _ = file.read_to_string(&mut buf);
+    let mut raw = Vec::with_capacity((len - seek_to) as usize);
+    if file.read_to_end(&mut raw).is_err() {
+        return TranscriptHint::default();
+    }
+    parse_transcript_bytes(&raw, seek_to > 0)
+}
 
-    let parsed: Vec<serde_json::Value> = buf
+fn parse_transcript_bytes(raw: &[u8], started_mid_file: bool) -> TranscriptHint {
+    // When seeking into the middle of a large UTF-8 JSONL file, skip up to the first newline
+    // so we never fail on split multi-byte Chinese characters or partial JSON lines.
+    let slice = if started_mid_file {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => raw,
+        }
+    } else {
+        raw
+    };
+    let text = String::from_utf8_lossy(slice);
+    let parsed: Vec<serde_json::Value> = text
         .lines()
         .filter_map(|l| {
             let trimmed = l.trim();
@@ -573,18 +677,46 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptHint {
             }
         })
         .collect();
+    parse_transcript_values(&parsed)
+}
 
-    if let Some(last) = parsed.last() {
-        hint.last_status = last
+fn parse_transcript_values(parsed: &[serde_json::Value]) -> TranscriptHint {
+    let mut hint = TranscriptHint::default();
+    let Some(last) = parsed.last() else {
+        return hint;
+    };
+    hint.last_type = last
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    hint.last_status = last
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    for item in parsed.iter().rev() {
+        let tp = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let st = item
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
-            .to_string();
-    }
-    for item in parsed.iter().rev().take(6) {
-        if let Some(arr) = item.get("tool_calls").and_then(|v| v.as_array()) {
-            if !arr.is_empty() {
-                hint.last_tools = arr
+            .to_ascii_uppercase();
+        if st.contains("WAITING") {
+            hint.any_waiting_status = true;
+        }
+        if tp == "GENERIC" {
+            hint.after_generic_count += 1;
+            continue;
+        }
+        if tp == "PLANNER_RESPONSE" {
+            if let Some(arr) = item.get("tool_calls").and_then(|v| v.as_array()) {
+                hint.active_turn_tools = arr
                     .iter()
                     .filter_map(|tc| {
                         tc.get("name")
@@ -593,10 +725,22 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptHint {
                             .map(|s| s.to_string())
                     })
                     .collect();
-                break;
             }
+            if hint
+                .active_turn_tools
+                .iter()
+                .any(|t| is_interactive_user_tool(t))
+                && hint.after_generic_count < hint.active_turn_tools.len()
+            {
+                hint.waiting_user_question = true;
+            }
+            break;
         }
+        // Any other turn boundary (USER_INPUT / SYSTEM_MESSAGE / CHECKPOINT / ERROR_MESSAGE)
+        // means the previous PLANNER_RESPONSE turn has already concluded.
+        break;
     }
+
     hint
 }
 
@@ -652,6 +796,106 @@ mod tests {
         assert_eq!(ann.last_user_view_ms, Some(1_797_582_180_990));
         assert!(ann.marked_as_unread);
         assert!(!ann.archived);
+    }
+
+    #[test]
+    fn detects_pending_ask_question_when_planner_response_is_done() {
+        let jsonl = concat!(
+            r#"{"step_index":35,"type":"GENERIC","status":"DONE"}"#,
+            "\n",
+            r#"{"step_index":36,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question"}]}"#,
+            "\n"
+        );
+        let hint = parse_transcript_bytes(jsonl.as_bytes(), false);
+        assert!(hint.waiting_user_question);
+        let (state, detail) = classify_antigravity_with_hint(
+            "CASCADE_RUN_STATUS_RUNNING",
+            true,
+            false,
+            0,
+            0,
+            false,
+            false,
+            &hint,
+        );
+        assert_eq!(state, SessionState::Attention);
+        assert_eq!(detail.as_deref(), Some("等待你回答问题"));
+    }
+
+    #[test]
+    fn detects_pending_ask_question_after_parallel_tool_completes() {
+        let jsonl = concat!(
+            r#"{"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"update_focus"},{"name":"ask_question"}]}"#,
+            "\n",
+            r#"{"step_index":11,"type":"GENERIC","status":"DONE"}"#,
+            "\n"
+        );
+        let hint = parse_transcript_bytes(jsonl.as_bytes(), false);
+        assert!(hint.waiting_user_question);
+        let (state, _) = classify_antigravity_with_hint(
+            "CASCADE_RUN_STATUS_RUNNING",
+            true,
+            false,
+            0,
+            0,
+            false,
+            false,
+            &hint,
+        );
+        assert_eq!(state, SessionState::Attention);
+    }
+
+    #[test]
+    fn clears_attention_once_ask_question_result_is_written() {
+        let jsonl = concat!(
+            r#"{"step_index":36,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question"}]}"#,
+            "\n",
+            r#"{"step_index":37,"type":"GENERIC","status":"DONE","content":"A1: yes"}"#,
+            "\n"
+        );
+        let hint = parse_transcript_bytes(jsonl.as_bytes(), false);
+        assert!(!hint.waiting_user_question);
+        let (state, detail) = classify_antigravity_with_hint(
+            "CASCADE_RUN_STATUS_RUNNING",
+            true,
+            false,
+            0,
+            0,
+            false,
+            false,
+            &hint,
+        );
+        assert_eq!(state, SessionState::Running);
+        assert_eq!(detail.as_deref(), Some("思考中"));
+    }
+
+    #[test]
+    fn handles_mid_utf8_tail_slice_without_failing() {
+        // Start with invalid UTF-8 continuation bytes simulating a seek inside a Chinese char.
+        let mut raw: Vec<u8> = vec![0xE4, 0xB8, 0xAD][1..].to_vec();
+        raw.extend_from_slice(b"truncated\"}\n");
+        raw.extend_from_slice(
+            br#"{"step_index":99,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question"}]}"#,
+        );
+        let hint = parse_transcript_bytes(&raw, true);
+        assert!(hint.waiting_user_question);
+    }
+
+    #[test]
+    fn bubbles_child_attention_to_parent() {
+        let hint = TranscriptHint::default();
+        let (state, detail) = classify_antigravity_with_hint(
+            "CASCADE_RUN_STATUS_IDLE",
+            true,
+            false,
+            1,
+            1,
+            false,
+            false,
+            &hint,
+        );
+        assert_eq!(state, SessionState::Attention);
+        assert_eq!(detail.as_deref(), Some("子任务等待你确认"));
     }
 
     #[test]
