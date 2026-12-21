@@ -79,8 +79,10 @@ export interface DockSettings {
   autoCollapseAfterJump: boolean;
   pinnedExpanded: boolean;
   alwaysOnTop: boolean;
+  showSubagents: boolean;
   windowMode: 'capsule' | 'panel' | string;
   windowOpacity: number;
+  borderWidth: number;
   panelWidth: number;
   panelHeight: number;
   windowX: number | null;

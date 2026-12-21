@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -22,6 +22,7 @@ import { CapsuleView } from './components/CapsuleView';
 import { SessionRow } from './components/SessionRow';
 import { SettingsView } from './components/SettingsView';
 import { TagEditorModal } from './components/TagEditorModal';
+import { createDragOrDoubleClickHandler } from './utils/titlebarGesture';
 import {
   tagColorIndex,
   type AgentKind,
@@ -60,8 +61,10 @@ const DEFAULT_SETTINGS: DockSettings = {
   autoCollapseAfterJump: true,
   pinnedExpanded: false,
   alwaysOnTop: true,
+  showSubagents: false,
   windowMode: 'panel',
   windowOpacity: 0.95,
+  borderWidth: 3,
   panelWidth: 404,
   panelHeight: 560,
   windowX: null,
@@ -116,6 +119,13 @@ export function App() {
     document.documentElement.style.setProperty('--dock-opacity', String(clamped));
   }, [settings.windowOpacity]);
 
+  // Apply glow border width CSS variable smoothly for both panel & capsule
+  useEffect(() => {
+    const raw = typeof settings.borderWidth === 'number' ? settings.borderWidth : 3;
+    const clamped = Math.round(Math.min(6, Math.max(0, raw)));
+    document.documentElement.style.setProperty('--dock-border-width', `${clamped}px`);
+  }, [settings.borderWidth]);
+
   // Initial load & live event subscriptions
   useEffect(() => {
     let alive = true;
@@ -160,9 +170,9 @@ export function App() {
     };
   }, []);
 
-  const handleStartDrag = () => {
+  const handleStartDrag = useCallback(() => {
     getCurrentWindow().startDragging().catch(() => {});
-  };
+  }, []);
 
   const handleStartResize = (direction: ResizeDirection) => (e: React.MouseEvent) => {
     if (e.button !== 0) return;
@@ -174,6 +184,11 @@ export function App() {
   const handlePreviewOpacity = useCallback((opacity: number) => {
     const clamped = Math.min(1, Math.max(0.3, Math.round(opacity * 100) / 100));
     setSettings((prev) => ({ ...prev, windowOpacity: clamped }));
+  }, []);
+
+  const handlePreviewBorderWidth = useCallback((width: number) => {
+    const clamped = Math.round(Math.min(6, Math.max(0, width)));
+    setSettings((prev) => ({ ...prev, borderWidth: clamped }));
   }, []);
 
   const handleResetGeometry = useCallback(
@@ -211,6 +226,24 @@ export function App() {
       showToast(`切换模式失败：${String(err)}`, true);
     }
   }, [showToast]);
+
+  const switchHudModeRef = useRef(switchHudMode);
+  switchHudModeRef.current = switchHudMode;
+  const startDragRef = useRef(handleStartDrag);
+  startDragRef.current = handleStartDrag;
+
+  const headerGesture = useMemo(
+    () =>
+      createDragOrDoubleClickHandler({
+        onStartDrag: () => startDragRef.current(),
+        onDoubleClick: () => {
+          void switchHudModeRef.current('capsule');
+        },
+      }),
+    [],
+  );
+
+  useEffect(() => () => headerGesture.dispose(), [headerGesture]);
 
   const handleSaveSettings = useCallback(async (next: DockSettings) => {
     const saved = await invoke<DockSettings>('update_settings', { settings: next });
@@ -382,12 +415,14 @@ export function App() {
     const q = query.trim().toLowerCase();
     const qTag = q.startsWith('#') ? q.slice(1) : q;
     const tagFilterKey = selectedTag ? selectedTag.toLowerCase() : null;
+    const showSubagents = Boolean(settings.showSubagents);
 
     const childrenByParent = new Map<string, SessionItem[]>();
     const roots: SessionItem[] = [];
     for (const s of all) {
       if (agentFilter !== 'all' && s.agent !== agentFilter) continue;
       if (s.parentId) {
+        if (!showSubagents) continue;
         const key = `${s.agent}:${s.parentId}`;
         const list = childrenByParent.get(key) ?? [];
         list.push(s);
@@ -407,7 +442,7 @@ export function App() {
         continue;
       }
 
-      const kids = childrenByParent.get(root.uid) ?? [];
+      const kids = showSubagents ? (childrenByParent.get(root.uid) ?? []) : [];
       const activeKids = kids.filter((k) => k.state !== 'idle');
 
       if (q) {
@@ -417,7 +452,9 @@ export function App() {
           root.sessionId.toLowerCase().includes(q) ||
           (qTag.length > 0 &&
             (root.tags ?? []).some((t) => t.toLowerCase().includes(qTag)));
-        const matchedKids = kids.filter((k) => k.title.toLowerCase().includes(q));
+        const matchedKids = showSubagents
+          ? kids.filter((k) => k.title.toLowerCase().includes(q))
+          : [];
         if (!matchesSelf && matchedKids.length === 0) continue;
         result.push({ root, children: matchesSelf ? kids : matchedKids });
         continue;
@@ -434,12 +471,13 @@ export function App() {
       }
     }
     return result;
-  }, [snapshot, filterView, agentFilter, selectedTag, pinnedOnly, query]);
+  }, [snapshot, filterView, agentFilter, selectedTag, pinnedOnly, query, settings.showSubagents]);
 
   if (mode === 'capsule') {
     return (
       <CapsuleView
         snapshot={snapshot}
+        borderWidth={settings.borderWidth}
         onExpand={() => switchHudMode('panel')}
         onHide={handleHide}
         onStartDrag={handleStartDrag}
@@ -450,9 +488,22 @@ export function App() {
   const counts = snapshot?.counts;
   const diag = snapshot?.diagnostics ?? null;
   const alert = snapshot?.lastAlert ?? null;
+  const showGlowBorder = (typeof settings.borderWidth === 'number' ? settings.borderWidth : 3) > 0;
+  const dominantState = counts?.attention
+    ? 'attention'
+    : counts?.error
+      ? 'error'
+      : counts?.running
+        ? 'running'
+        : counts?.done
+          ? 'done'
+          : 'idle';
 
   return (
     <div className="panel-shell">
+      {showGlowBorder && (
+        <div className={`hud-glow-ring panel-ring glow-${dominantState}`} aria-hidden="true" />
+      )}
       {RESIZE_HANDLES.map(({ dir, cls }) => (
         <div
           key={dir}
@@ -461,15 +512,12 @@ export function App() {
           aria-hidden="true"
         />
       ))}
-      <div className="panel-card">
+      <div className={`panel-card${showGlowBorder ? '' : ' no-glow-border'}`}>
         {/* Header */}
         <div
           className="panel-header"
-          onMouseDown={(e) => {
-            if (e.button === 0 && (e.target as HTMLElement).closest('button') === null) {
-              handleStartDrag();
-            }
-          }}
+          title="拖动移动位置，双击收起为迷你胶囊"
+          onMouseDown={headerGesture.onMouseDown}
         >
           <div className="brand-row">
             {showSettings ? (
@@ -482,19 +530,7 @@ export function App() {
                 <ArrowLeft size={14} />
               </button>
             ) : (
-              <span
-                className={`dot dot-${
-                  counts?.attention
-                    ? 'attention'
-                    : counts?.error
-                      ? 'error'
-                      : counts?.running
-                        ? 'running'
-                        : counts?.done
-                          ? 'done'
-                          : 'idle'
-                }`}
-              />
+              <span className={`dot dot-${dominantState}`} />
             )}
             <span className="brand-title">{showSettings ? '设置与诊断' : 'Agents Dock'}</span>
             {!showSettings && counts && (
@@ -565,6 +601,7 @@ export function App() {
             diagnostics={diag}
             onSave={handleSaveSettings}
             onPreviewOpacity={handlePreviewOpacity}
+            onPreviewBorderWidth={handlePreviewBorderWidth}
             onResetGeometry={handleResetGeometry}
             onLaunchDsh={() => handleLaunchApp('dsh')}
             onNotify={(m) => showToast(m)}
@@ -762,6 +799,7 @@ export function App() {
                 </div>
               ) : (
                 displayedTree.map(({ root, children }) => {
+                  const showSubagents = Boolean(settings.showSubagents);
                   const defaultExpanded = root.activeSubagentCount > 0;
                   const isExpanded = expandedParents.has(root.uid)
                     ? Boolean(expandedParents.get(root.uid))
@@ -771,7 +809,8 @@ export function App() {
                     <div key={root.uid} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                       <SessionRow
                         item={root}
-                        hasChildren={children.length > 0}
+                        showSubagents={showSubagents}
+                        hasChildren={showSubagents && children.length > 0}
                         collapsed={isCollapsed}
                         onToggleCollapse={() =>
                           setExpandedParents((prev) => {
@@ -798,7 +837,8 @@ export function App() {
                           });
                         }}
                       />
-                      {!isCollapsed &&
+                      {showSubagents &&
+                        !isCollapsed &&
                         children.map((kid) => (
                           <SessionRow
                             key={kid.uid}

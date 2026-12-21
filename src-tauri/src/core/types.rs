@@ -169,6 +169,9 @@ pub const PANEL_MAX_HEIGHT: f64 = 1200.0;
 pub const DEFAULT_WINDOW_OPACITY: f64 = 0.95;
 pub const MIN_WINDOW_OPACITY: f64 = 0.30;
 pub const MAX_WINDOW_OPACITY: f64 = 1.00;
+pub const DEFAULT_BORDER_WIDTH: f64 = 3.0;
+pub const MIN_BORDER_WIDTH: f64 = 0.0;
+pub const MAX_BORDER_WIDTH: f64 = 6.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -180,8 +183,10 @@ pub struct DockSettings {
     pub auto_collapse_after_jump: bool,
     pub pinned_expanded: bool,
     pub always_on_top: bool,
+    pub show_subagents: bool,
     pub window_mode: String,
     pub window_opacity: f64,
+    pub border_width: f64,
     pub panel_width: f64,
     pub panel_height: f64,
     pub window_x: Option<i32>,
@@ -198,8 +203,10 @@ impl Default for DockSettings {
             auto_collapse_after_jump: true,
             pinned_expanded: false,
             always_on_top: true,
+            show_subagents: false,
             window_mode: "panel".to_string(),
             window_opacity: DEFAULT_WINDOW_OPACITY,
+            border_width: DEFAULT_BORDER_WIDTH,
             panel_width: DEFAULT_PANEL_WIDTH,
             panel_height: DEFAULT_PANEL_HEIGHT,
             window_x: None,
@@ -216,6 +223,14 @@ impl DockSettings {
         self.window_opacity =
             (self.window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY) * 100.0).round()
                 / 100.0;
+
+        if !self.border_width.is_finite() {
+            self.border_width = DEFAULT_BORDER_WIDTH;
+        }
+        self.border_width = self
+            .border_width
+            .clamp(MIN_BORDER_WIDTH, MAX_BORDER_WIDTH)
+            .round();
 
         if !self.panel_width.is_finite() {
             self.panel_width = DEFAULT_PANEL_WIDTH;

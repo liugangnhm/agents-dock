@@ -769,6 +769,7 @@ pub fn run() {
             // before showing the window so there is no startup jump/flash.
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_always_on_top(settings.always_on_top);
+                let _ = win.set_maximizable(false);
                 let _ = apply_hud_geometry(&win, &geom, &settings.window_mode, false, false);
                 if !start_minimized {
                     let _ = win.show();

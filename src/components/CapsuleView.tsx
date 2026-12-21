@@ -1,14 +1,39 @@
+import { useEffect, useMemo, useRef } from 'react';
 import { GripVertical, Maximize2, Minus } from 'lucide-react';
 import type { DockSnapshot } from '../types';
+import { createDragOrDoubleClickHandler } from '../utils/titlebarGesture';
 
 interface Props {
   snapshot: DockSnapshot | null;
+  borderWidth?: number;
   onExpand: () => void;
   onHide: () => void;
   onStartDrag: () => void;
 }
 
-export function CapsuleView({ snapshot, onExpand, onHide, onStartDrag }: Props) {
+export function CapsuleView({
+  snapshot,
+  borderWidth = 3,
+  onExpand,
+  onHide,
+  onStartDrag,
+}: Props) {
+  const startDragRef = useRef(onStartDrag);
+  startDragRef.current = onStartDrag;
+  const expandRef = useRef(onExpand);
+  expandRef.current = onExpand;
+
+  const dragGesture = useMemo(
+    () =>
+      createDragOrDoubleClickHandler({
+        onStartDrag: () => startDragRef.current(),
+        onDoubleClick: () => expandRef.current(),
+      }),
+    [],
+  );
+
+  useEffect(() => () => dragGesture.dispose(), [dragGesture]);
+
   const counts = snapshot?.counts ?? {
     attention: 0,
     error: 0,
@@ -22,42 +47,41 @@ export function CapsuleView({ snapshot, onExpand, onHide, onStartDrag }: Props) 
   const hasError = counts.error > 0;
   const hasActive = counts.attention + counts.error + counts.running + counts.done > 0;
 
-  const orbClass = hasAttention
-    ? 'dot dot-attention'
+  const dominantState = hasAttention
+    ? 'attention'
     : hasError
-      ? 'dot dot-error'
+      ? 'error'
       : counts.running > 0
-        ? 'dot dot-running'
+        ? 'running'
         : counts.done > 0
-          ? 'dot dot-done'
-          : 'dot dot-idle';
+          ? 'done'
+          : 'idle';
+
+  const orbClass = `dot dot-${dominantState}`;
+  const showGlowBorder = borderWidth > 0;
 
   return (
     <div className="capsule-shell">
+      {showGlowBorder && (
+        <div className={`hud-glow-ring capsule-ring glow-${dominantState}`} aria-hidden="true" />
+      )}
       <div
-        className={`capsule-bar${hasAttention ? ' has-attention' : hasError ? ' has-error' : ''}`}
+        className={`capsule-bar${hasAttention ? ' has-attention' : hasError ? ' has-error' : ''}${
+          showGlowBorder ? '' : ' no-glow-border'
+        }`}
+        title={
+          snapshot?.lastAlert?.message
+            ? `${snapshot.lastAlert.message}（按住拖动位置，双击展开）`
+            : '按住拖动胶囊位置，双击展开面板'
+        }
+        onMouseDown={dragGesture.onMouseDown}
       >
-        <div
-          className="capsule-drag"
-          title="拖动胶囊位置"
-          onMouseDown={(e) => {
-            if (e.button === 0) onStartDrag();
-          }}
-        >
+        <div className="capsule-drag">
           <GripVertical size={13} />
           <span className={orbClass} />
         </div>
 
-        <button
-          type="button"
-          className="capsule-counts"
-          onClick={onExpand}
-          title={
-            snapshot?.lastAlert?.message
-              ? `${snapshot.lastAlert.message}（点击展开跳转）`
-              : '点击展开 Agents Dock 会话面板'
-          }
-        >
+        <div className="capsule-counts">
           {hasActive ? (
             <>
               {counts.attention > 0 && (
@@ -72,7 +96,7 @@ export function CapsuleView({ snapshot, onExpand, onHide, onStartDrag }: Props) 
           ) : (
             <span className="capsule-idle-text">Agents 空闲</span>
           )}
-        </button>
+        </div>
 
         <div className="capsule-actions">
           <button

@@ -7,6 +7,7 @@ interface Props {
   diagnostics: BridgeDiagnostics | null;
   onSave: (next: DockSettings) => Promise<void>;
   onPreviewOpacity: (opacity: number) => void;
+  onPreviewBorderWidth: (width: number) => void;
   onResetGeometry: (resetSize: boolean, resetPosition: boolean) => Promise<void>;
   onLaunchDsh: () => void;
   onNotify: (msg: string) => void;
@@ -14,12 +15,14 @@ interface Props {
 
 const HOTKEY_PRESETS = ['Alt+Shift+D', 'Ctrl+Alt+D', 'Alt+Shift+A'];
 const OPACITY_PRESETS = [0.5, 0.7, 0.85, 1.0];
+const BORDER_WIDTH_PRESETS = [0, 2, 3, 4, 6];
 
 export function SettingsView({
   settings,
   diagnostics,
   onSave,
   onPreviewOpacity,
+  onPreviewBorderWidth,
   onResetGeometry,
   onLaunchDsh,
   onNotify,
@@ -28,6 +31,7 @@ export function SettingsView({
   const [savingHotkey, setSavingHotkey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const opacityTimerRef = useRef<number | null>(null);
+  const borderTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setHotkey(settings.globalHotkey);
@@ -38,8 +42,33 @@ export function SettingsView({
       if (opacityTimerRef.current !== null) {
         window.clearTimeout(opacityTimerRef.current);
       }
+      if (borderTimerRef.current !== null) {
+        window.clearTimeout(borderTimerRef.current);
+      }
     };
   }, []);
+
+  const scheduleBorderSave = (next: number) => {
+    if (borderTimerRef.current !== null) {
+      window.clearTimeout(borderTimerRef.current);
+    }
+    borderTimerRef.current = window.setTimeout(() => {
+      borderTimerRef.current = null;
+      void patch({ borderWidth: next });
+    }, 220);
+  };
+
+  const commitBorderNow = (next: number) => {
+    if (borderTimerRef.current !== null) {
+      window.clearTimeout(borderTimerRef.current);
+      borderTimerRef.current = null;
+    }
+    void patch({ borderWidth: next });
+  };
+
+  const borderWidthPx = Math.round(
+    Math.min(6, Math.max(0, typeof settings.borderWidth === 'number' ? settings.borderWidth : 3)),
+  );
 
   const scheduleOpacitySave = (next: number) => {
     if (opacityTimerRef.current !== null) {
@@ -149,7 +178,7 @@ export function SettingsView({
           <div className="setting-row">
             <span className="setting-label">
               <span>窗口透明度</span>
-              <span className="setting-desc">实时生效并自动保存（悬浮胶囊与展开面板同步）</span>
+              <span className="setting-desc">实时生效并自动保存（低透明度时高亮流光边框仍保持清晰可见）</span>
             </span>
             <span className="opacity-value">{opacityPct}%</span>
           </div>
@@ -200,6 +229,55 @@ export function SettingsView({
         <div className="setting-block" style={{ marginTop: 4 }}>
           <div className="setting-row">
             <span className="setting-label">
+              <span>高亮流光边框粗细</span>
+              <span className="setting-desc">0px 可关闭动画边框，1–6px 实时调整并自动保存</span>
+            </span>
+            <span className="opacity-value">{borderWidthPx === 0 ? '关闭' : `${borderWidthPx}px`}</span>
+          </div>
+          <div className="opacity-slider-row">
+            <input
+              type="range"
+              className="opacity-range"
+              min={0}
+              max={6}
+              step={1}
+              value={borderWidthPx}
+              aria-label="高亮流光边框粗细"
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                onPreviewBorderWidth(next);
+                scheduleBorderSave(next);
+              }}
+              onPointerUp={(e) => {
+                const next = Number((e.target as HTMLInputElement).value);
+                commitBorderNow(next);
+              }}
+              onKeyUp={(e) => {
+                const next = Number((e.target as HTMLInputElement).value);
+                commitBorderNow(next);
+              }}
+            />
+          </div>
+          <div className="preset-row">
+            {BORDER_WIDTH_PRESETS.map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={`btn-ghost${borderWidthPx === v ? ' active' : ''}`}
+                onClick={() => {
+                  onPreviewBorderWidth(v);
+                  commitBorderNow(v);
+                }}
+              >
+                {v === 0 ? '关闭' : `${v}px`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="setting-block" style={{ marginTop: 4 }}>
+          <div className="setting-row">
+            <span className="setting-label">
               <span>窗口大小与位置记忆</span>
               <span className="setting-desc">
                 拖拽边缘或右下角缩放，下次启动/呼出自动还原（当前 {Math.round(settings.panelWidth)} ×{' '}
@@ -242,6 +320,18 @@ export function SettingsView({
             type="checkbox"
             checked={settings.notificationsEnabled}
             onChange={(e) => patch({ notificationsEnabled: e.target.checked })}
+          />
+        </label>
+
+        <label className="setting-row">
+          <span className="setting-label">
+            <span>显示子任务（Sub-agent）</span>
+            <span className="setting-desc">默认关闭；开启后显示子任务数并可展开查看子代理</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.showSubagents)}
+            onChange={(e) => patch({ showSubagents: e.target.checked })}
           />
         </label>
 

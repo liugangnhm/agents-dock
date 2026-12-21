@@ -22,6 +22,7 @@ import {
 interface Props {
   item: SessionItem;
   isChild?: boolean;
+  showSubagents?: boolean;
   hasChildren?: boolean;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -40,6 +41,7 @@ interface Props {
 export function SessionRow({
   item,
   isChild = false,
+  showSubagents = false,
   hasChildren = false,
   collapsed = false,
   onToggleCollapse,
@@ -65,21 +67,22 @@ export function SessionRow({
       onContextMenu={(e) => onContextMenu(e, item)}
       title={item.workspace ? `${item.title}\n${item.workspace}` : item.title}
     >
-      {!isChild && hasChildren ? (
-        <button
-          type="button"
-          className="twisty-btn"
-          onClick={(e) => {
-            stop(e);
-            onToggleCollapse?.();
-          }}
-          title={collapsed ? '展开子 Agent' : '收起子 Agent'}
-        >
-          {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-        </button>
-      ) : (
-        <span className="twisty-spacer" />
-      )}
+      {showSubagents &&
+        (!isChild && hasChildren ? (
+          <button
+            type="button"
+            className="twisty-btn"
+            onClick={(e) => {
+              stop(e);
+              onToggleCollapse?.();
+            }}
+            title={collapsed ? '展开子 Agent' : '收起子 Agent'}
+          >
+            {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+          </button>
+        ) : (
+          <span className="twisty-spacer" />
+        ))}
 
       <span className={`dot dot-${item.state}`} />
 
@@ -93,8 +96,13 @@ export function SessionRow({
             </span>
           )}
           <span className="row-title">{item.title}</span>
-          {!isChild && item.subagentCount > 0 && (
-            <span className="row-time">·{item.subagentCount}子</span>
+          {!isChild && showSubagents && item.subagentCount > 0 && (
+            <span
+              className="subagent-count-badge"
+              title={`含 ${item.subagentCount} 个子任务`}
+            >
+              {item.subagentCount} 子任务
+            </span>
           )}
         </div>
         <div className="row-sub">
