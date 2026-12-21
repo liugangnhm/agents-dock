@@ -67,7 +67,7 @@ impl DshBridgeAdapter {
         None
     }
 
-    pub async fn snapshot(&self) -> Vec<SessionItem> {
+    pub async fn snapshot(&self, pinned_ids: &HashSet<String>) -> Vec<SessionItem> {
         let app_running = Self::is_app_running();
         let bridge_connected = self.bridge.is_dsh_connected();
 
@@ -78,7 +78,7 @@ impl DshBridgeAdapter {
         }
 
         // Graceful fallback: read local DSH session_projcache.json so user still sees recent DSH sessions
-        self.read_disk_projcache_fallback(app_running)
+        self.read_disk_projcache_fallback(app_running, pinned_ids)
     }
 
     fn project_live_envelope(
@@ -165,12 +165,18 @@ impl DshBridgeAdapter {
                 step_count: None,
                 subagent_count: sub_total,
                 active_subagent_count: sub_active,
+                pinned: false,
+                tags: Vec::new(),
             });
         }
         items
     }
 
-    fn read_disk_projcache_fallback(&self, app_running: bool) -> Vec<SessionItem> {
+    fn read_disk_projcache_fallback(
+        &self,
+        app_running: bool,
+        pinned_ids: &HashSet<String>,
+    ) -> Vec<SessionItem> {
         let path = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".dsh")
@@ -248,12 +254,20 @@ impl DshBridgeAdapter {
                 step_count: steps,
                 subagent_count: 0,
                 active_subagent_count: 0,
+                pinned: false,
+                tags: Vec::new(),
             });
         }
 
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        items.truncate(MAX_FALLBACK_SESSIONS);
-        items
+        // Keep top MAX_FALLBACK_SESSIONS plus any older pinned sessions
+        let mut kept = Vec::with_capacity(items.len().min(MAX_FALLBACK_SESSIONS + pinned_ids.len()));
+        for (idx, it) in items.into_iter().enumerate() {
+            if idx < MAX_FALLBACK_SESSIONS || pinned_ids.contains(&it.session_id) {
+                kept.push(it);
+            }
+        }
+        kept
     }
 
     pub async fn jump(&self, session_id: &str) -> JumpOutcome {

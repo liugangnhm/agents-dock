@@ -94,6 +94,10 @@ pub struct SessionItem {
     pub step_count: Option<i64>,
     pub subagent_count: usize,
     pub active_subagent_count: usize,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,10 +156,22 @@ pub struct DockSnapshot {
     pub diagnostics: BridgeDiagnostics,
     pub generated_at: i64,
     pub last_alert: Option<AlertEvent>,
+    #[serde(default)]
+    pub all_tags: Vec<String>,
 }
 
+pub const DEFAULT_PANEL_WIDTH: f64 = 404.0;
+pub const DEFAULT_PANEL_HEIGHT: f64 = 560.0;
+pub const PANEL_MIN_WIDTH: f64 = 320.0;
+pub const PANEL_MIN_HEIGHT: f64 = 340.0;
+pub const PANEL_MAX_WIDTH: f64 = 960.0;
+pub const PANEL_MAX_HEIGHT: f64 = 1200.0;
+pub const DEFAULT_WINDOW_OPACITY: f64 = 0.95;
+pub const MIN_WINDOW_OPACITY: f64 = 0.30;
+pub const MAX_WINDOW_OPACITY: f64 = 1.00;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct DockSettings {
     pub theme: String,
     pub global_hotkey: String,
@@ -165,6 +181,11 @@ pub struct DockSettings {
     pub pinned_expanded: bool,
     pub always_on_top: bool,
     pub window_mode: String,
+    pub window_opacity: f64,
+    pub panel_width: f64,
+    pub panel_height: f64,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
 }
 
 impl Default for DockSettings {
@@ -178,6 +199,53 @@ impl Default for DockSettings {
             pinned_expanded: false,
             always_on_top: true,
             window_mode: "panel".to_string(),
+            window_opacity: DEFAULT_WINDOW_OPACITY,
+            panel_width: DEFAULT_PANEL_WIDTH,
+            panel_height: DEFAULT_PANEL_HEIGHT,
+            window_x: None,
+            window_y: None,
         }
+    }
+}
+
+impl DockSettings {
+    pub fn sanitized(mut self) -> Self {
+        if !self.window_opacity.is_finite() {
+            self.window_opacity = DEFAULT_WINDOW_OPACITY;
+        }
+        self.window_opacity =
+            (self.window_opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY) * 100.0).round()
+                / 100.0;
+
+        if !self.panel_width.is_finite() {
+            self.panel_width = DEFAULT_PANEL_WIDTH;
+        }
+        self.panel_width = self
+            .panel_width
+            .clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH)
+            .round();
+
+        if !self.panel_height.is_finite() {
+            self.panel_height = DEFAULT_PANEL_HEIGHT;
+        }
+        self.panel_height = self
+            .panel_height
+            .clamp(PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT)
+            .round();
+
+        if self.window_mode != "capsule" {
+            self.window_mode = "panel".to_string();
+        }
+        // Discard obviously invalid minimized sentinel coordinates (e.g. -32000 on Windows)
+        if let (Some(x), Some(y)) = (self.window_x, self.window_y) {
+            if x <= -10_000 || y <= -10_000 || x >= 50_000 || y >= 50_000 {
+                self.window_x = None;
+                self.window_y = None;
+            }
+        } else {
+            self.window_x = None;
+            self.window_y = None;
+        }
+        self
     }
 }

@@ -1,27 +1,67 @@
-import { useState } from 'react';
-import { Check, Copy, Play } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, Play, RotateCcw } from 'lucide-react';
 import type { BridgeDiagnostics, DockSettings } from '../types';
 
 interface Props {
   settings: DockSettings;
   diagnostics: BridgeDiagnostics | null;
   onSave: (next: DockSettings) => Promise<void>;
+  onPreviewOpacity: (opacity: number) => void;
+  onResetGeometry: (resetSize: boolean, resetPosition: boolean) => Promise<void>;
   onLaunchDsh: () => void;
   onNotify: (msg: string) => void;
 }
 
 const HOTKEY_PRESETS = ['Alt+Shift+D', 'Ctrl+Alt+D', 'Alt+Shift+A'];
+const OPACITY_PRESETS = [0.5, 0.7, 0.85, 1.0];
 
 export function SettingsView({
   settings,
   diagnostics,
   onSave,
+  onPreviewOpacity,
+  onResetGeometry,
   onLaunchDsh,
   onNotify,
 }: Props) {
   const [hotkey, setHotkey] = useState(settings.globalHotkey);
   const [savingHotkey, setSavingHotkey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const opacityTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setHotkey(settings.globalHotkey);
+  }, [settings.globalHotkey]);
+
+  useEffect(() => {
+    return () => {
+      if (opacityTimerRef.current !== null) {
+        window.clearTimeout(opacityTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleOpacitySave = (next: number) => {
+    if (opacityTimerRef.current !== null) {
+      window.clearTimeout(opacityTimerRef.current);
+    }
+    opacityTimerRef.current = window.setTimeout(() => {
+      opacityTimerRef.current = null;
+      void patch({ windowOpacity: next });
+    }, 220);
+  };
+
+  const commitOpacityNow = (next: number) => {
+    if (opacityTimerRef.current !== null) {
+      window.clearTimeout(opacityTimerRef.current);
+      opacityTimerRef.current = null;
+    }
+    void patch({ windowOpacity: next });
+  };
+
+  const opacityPct = Math.round(
+    Math.min(1, Math.max(0.3, settings.windowOpacity ?? 0.95)) * 100,
+  );
 
   const patch = async (partial: Partial<DockSettings>) => {
     await onSave({ ...settings, ...partial });
@@ -102,6 +142,90 @@ export function SettingsView({
                 {t.label}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="setting-block" style={{ marginTop: 4 }}>
+          <div className="setting-row">
+            <span className="setting-label">
+              <span>窗口透明度</span>
+              <span className="setting-desc">实时生效并自动保存（悬浮胶囊与展开面板同步）</span>
+            </span>
+            <span className="opacity-value">{opacityPct}%</span>
+          </div>
+          <div className="opacity-slider-row">
+            <input
+              type="range"
+              className="opacity-range"
+              min={30}
+              max={100}
+              step={1}
+              value={opacityPct}
+              aria-label="窗口透明度"
+              onChange={(e) => {
+                const next = Number(e.target.value) / 100;
+                onPreviewOpacity(next);
+                scheduleOpacitySave(next);
+              }}
+              onPointerUp={(e) => {
+                const next = Number((e.target as HTMLInputElement).value) / 100;
+                commitOpacityNow(next);
+              }}
+              onKeyUp={(e) => {
+                const next = Number((e.target as HTMLInputElement).value) / 100;
+                commitOpacityNow(next);
+              }}
+            />
+          </div>
+          <div className="preset-row">
+            {OPACITY_PRESETS.map((v) => {
+              const pct = Math.round(v * 100);
+              return (
+                <button
+                  key={pct}
+                  type="button"
+                  className={`btn-ghost${Math.abs(opacityPct - pct) <= 1 ? ' active' : ''}`}
+                  onClick={() => {
+                    onPreviewOpacity(v);
+                    commitOpacityNow(v);
+                  }}
+                >
+                  {pct}%
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="setting-block" style={{ marginTop: 4 }}>
+          <div className="setting-row">
+            <span className="setting-label">
+              <span>窗口大小与位置记忆</span>
+              <span className="setting-desc">
+                拖拽边缘或右下角缩放，下次启动/呼出自动还原（当前 {Math.round(settings.panelWidth)} ×{' '}
+                {Math.round(settings.panelHeight)}
+                {settings.windowX !== null && settings.windowY !== null
+                  ? ` · 位置 (${settings.windowX}, ${settings.windowY})`
+                  : ''}
+                ）
+              </span>
+            </span>
+          </div>
+          <div className="preset-row">
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void onResetGeometry(true, false)}
+            >
+              <RotateCcw size={11} /> 重置大小
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void onResetGeometry(false, true)}
+            >
+              <RotateCcw size={11} /> 重置位置
+            </button>
           </div>
         </div>
       </div>

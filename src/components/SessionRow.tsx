@@ -5,13 +5,17 @@ import {
   ChevronRight,
   Copy,
   FolderOpen,
+  Pin,
+  PinOff,
   Play,
+  Tag,
   Terminal,
 } from 'lucide-react';
 import {
   AGENT_LABELS,
   STATE_LABELS,
   formatRelativeTime,
+  tagColorIndex,
   type SessionItem,
 } from '../types';
 
@@ -22,6 +26,9 @@ interface Props {
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   onJump: (item: SessionItem) => void;
+  onTogglePin: (item: SessionItem) => void;
+  onEditTags: (item: SessionItem) => void;
+  onClickTag: (tag: string) => void;
   onMarkRead: (item: SessionItem) => void;
   onOpenDir: (item: SessionItem) => void;
   onCopyId: (item: SessionItem) => void;
@@ -37,6 +44,9 @@ export function SessionRow({
   collapsed = false,
   onToggleCollapse,
   onJump,
+  onTogglePin,
+  onEditTags,
+  onClickTag,
   onMarkRead,
   onOpenDir,
   onCopyId,
@@ -49,8 +59,8 @@ export function SessionRow({
   return (
     <div
       className={`session-row state-${item.state}${isChild ? ' child' : ''}${
-        !item.appRunning ? ' offline' : ''
-      }`}
+        !isChild && item.pinned ? ' is-pinned' : ''
+      }${!item.appRunning ? ' offline' : ''}`}
       onClick={() => onJump(item)}
       onContextMenu={(e) => onContextMenu(e, item)}
       title={item.workspace ? `${item.title}\n${item.workspace}` : item.title}
@@ -77,6 +87,11 @@ export function SessionRow({
 
       <div className="row-main">
         <div className="row-top">
+          {!isChild && item.pinned && (
+            <span className="pin-indicator" title="已置顶常驻">
+              <Pin size={10} />
+            </span>
+          )}
           <span className="row-title">{item.title}</span>
           {!isChild && item.subagentCount > 0 && (
             <span className="row-time">·{item.subagentCount}子</span>
@@ -86,6 +101,21 @@ export function SessionRow({
           {item.projectName && <span className="row-project">{item.projectName}</span>}
           {item.stateDetail && <span className="row-detail">{item.stateDetail}</span>}
         </div>
+        {!isChild && item.tags.length > 0 && (
+          <div className="row-tags" onClick={stop}>
+            {item.tags.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className={`tag-chip tag-c-${tagColorIndex(t)}`}
+                title={`按标签 #${t} 筛选`}
+                onClick={() => onClickTag(t)}
+              >
+                #{t}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="row-right">
@@ -97,6 +127,26 @@ export function SessionRow({
         </div>
 
         <div className="row-hover-actions" onClick={stop}>
+          {!isChild && (
+            <>
+              <button
+                type="button"
+                className={`icon-btn sm${item.pinned ? ' active' : ''}`}
+                title={item.pinned ? '取消置顶常驻' : '置顶/常驻收藏'}
+                onClick={() => onTogglePin(item)}
+              >
+                {item.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+              </button>
+              <button
+                type="button"
+                className={`icon-btn sm${item.tags.length > 0 ? ' active' : ''}`}
+                title="管理标签"
+                onClick={() => onEditTags(item)}
+              >
+                <Tag size={12} />
+              </button>
+            </>
+          )}
           {!item.appRunning && (
             <button
               type="button"

@@ -93,7 +93,7 @@ impl AntigravityAdapter {
         }
     }
 
-    pub fn snapshot(&self) -> Vec<SessionItem> {
+    pub fn snapshot(&self, pinned_ids: &HashSet<String>) -> Vec<SessionItem> {
         let db = Self::db_path();
         if !db.exists() {
             return Vec::new();
@@ -136,7 +136,7 @@ impl AntigravityAdapter {
             project: String,
         }
 
-        let roots: Vec<RawRow> = root_stmt
+        let mut roots: Vec<RawRow> = root_stmt
             .query_map([MAX_RECENT_ROOTS as i64], |r| {
                 let ws_raw: String = r.get(7)?;
                 let (ws, proj) = parse_workspace_uris(&ws_raw);
@@ -158,7 +158,43 @@ impl AntigravityAdapter {
             .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default();
 
-        let root_ids: HashSet<String> = roots.iter().map(|r| r.id.clone()).collect();
+        let mut root_ids: HashSet<String> = roots.iter().map(|r| r.id.clone()).collect();
+
+        // Ensure pinned/bookmarked sessions remain resident even when older than MAX_RECENT_ROOTS
+        if !pinned_ids.is_empty() {
+            if let Ok(mut pin_stmt) = con.prepare(
+                "SELECT conversation_id, title, status, not_fully_idle, killed,
+                        step_count, last_modified_time, workspace_uris
+                 FROM conversation_summaries
+                 WHERE conversation_id = ? AND parent_conversation_id = ''",
+            ) {
+                for pid in pinned_ids {
+                    if root_ids.contains(pid) {
+                        continue;
+                    }
+                    if let Ok(row) = pin_stmt.query_row([pid.as_str()], |r| {
+                        let ws_raw: String = r.get(7)?;
+                        let (ws, proj) = parse_workspace_uris(&ws_raw);
+                        let mod_str: String = r.get(6)?;
+                        Ok(RawRow {
+                            id: r.get(0)?,
+                            parent_id: None,
+                            title: r.get::<_, String>(1).unwrap_or_default(),
+                            status: r.get::<_, String>(2).unwrap_or_default(),
+                            nfi: r.get::<_, i64>(3).unwrap_or(0) != 0,
+                            killed: r.get::<_, i64>(4).unwrap_or(0) != 0,
+                            steps: r.get::<_, i64>(5).unwrap_or(0),
+                            modified_ms: parse_timestamp_ms(&mod_str),
+                            workspace: ws,
+                            project: proj,
+                        })
+                    }) {
+                        root_ids.insert(row.id.clone());
+                        roots.push(row);
+                    }
+                }
+            }
+        }
 
         // Fetch child sub-agents for those roots
         let mut child_stmt = match con.prepare(
@@ -320,6 +356,8 @@ impl AntigravityAdapter {
                 step_count: Some(row.steps),
                 subagent_count: total_kids,
                 active_subagent_count: active_kids,
+                pinned: false,
+                tags: Vec::new(),
             });
 
             // Include child sub-agents (active ones always, plus recent completed ones up to 5)
@@ -359,6 +397,8 @@ impl AntigravityAdapter {
                     step_count: Some(k.steps),
                     subagent_count: 0,
                     active_subagent_count: 0,
+                    pinned: false,
+                    tags: Vec::new(),
                 });
             }
         }
@@ -901,7 +941,7 @@ mod tests {
     #[test]
     fn snapshot_reads_local_db_without_locking() {
         let adapter = AntigravityAdapter::new();
-        let items = adapter.snapshot();
+        let items = adapter.snapshot(&HashSet::new());
         if AntigravityAdapter::db_exists() {
             assert!(!items.is_empty(), "expected local Antigravity sessions");
         }

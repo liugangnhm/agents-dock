@@ -1,6 +1,6 @@
 [package]
 name = "agents-dock"
-version = "0.1.1"
+version = "0.2.0"
 description = "Cross-agent session hub and one-click switcher HUD"
 authors = ["Agents Dock"]
 edition = "2021"

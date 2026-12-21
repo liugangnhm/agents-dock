@@ -18,6 +18,8 @@ export interface SessionItem {
   stepCount: number | null;
   subagentCount: number;
   activeSubagentCount: number;
+  pinned: boolean;
+  tags: string[];
 }
 
 export interface StateCounts {
@@ -57,6 +59,7 @@ export interface DockSnapshot {
   diagnostics: BridgeDiagnostics;
   generatedAt: number;
   lastAlert: AlertEvent | null;
+  allTags: string[];
 }
 
 export interface JumpOutcome {
@@ -77,6 +80,11 @@ export interface DockSettings {
   pinnedExpanded: boolean;
   alwaysOnTop: boolean;
   windowMode: 'capsule' | 'panel' | string;
+  windowOpacity: number;
+  panelWidth: number;
+  panelHeight: number;
+  windowX: number | null;
+  windowY: number | null;
 }
 
 export const STATE_LABELS: Record<SessionState, string> = {
@@ -95,6 +103,15 @@ export const AGENT_LABELS: Record<AgentKind, string> = {
   kimi: 'Kimi',
   terminal: 'Term',
 };
+
+export function tagColorIndex(tag: string): number {
+  let hash = 0;
+  const s = tag.toLowerCase();
+  for (let i = 0; i < s.length; i += 1) {
+    hash = (hash * 31 + s.charCodeAt(i)) >>> 0;
+  }
+  return hash % 6;
+}
 
 export function formatRelativeTime(tsMs: number): string {
   if (!tsMs || tsMs <= 0) return '';

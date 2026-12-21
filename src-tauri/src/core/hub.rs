@@ -12,6 +12,7 @@ use crate::adapters::antigravity::AntigravityAdapter;
 use crate::adapters::dsh::DshBridgeAdapter;
 use crate::adapters::now_ms;
 use crate::bridge_server::BridgeHub;
+use crate::core::session_meta::{load_session_meta, save_session_meta, SessionMetaStore};
 use crate::core::settings::{load_settings, save_settings};
 use crate::core::types::{
     AgentKind, AlertEvent, BridgeDiagnostics, DockSettings, DockSnapshot, JumpOutcome, SessionItem,
@@ -36,6 +37,7 @@ fn resolve_dsh_install_cmd() -> String {
 
 struct HubInner {
     settings: DockSettings,
+    session_meta: SessionMetaStore,
     last_snapshot: Option<DockSnapshot>,
     prev_states: HashMap<String, SessionState>,
     notified_at: HashMap<String, i64>,
@@ -54,12 +56,14 @@ pub struct StateHub {
 impl StateHub {
     pub fn new(bridge: Arc<BridgeHub>) -> Arc<Self> {
         let settings = load_settings();
+        let session_meta = load_session_meta();
         Arc::new(Self {
             antigravity: Arc::new(AntigravityAdapter::new()),
             dsh: Arc::new(DshBridgeAdapter::new(Arc::clone(&bridge))),
             bridge,
             inner: Mutex::new(HubInner {
                 settings,
+                session_meta,
                 last_snapshot: None,
                 prev_states: HashMap::new(),
                 notified_at: HashMap::new(),
@@ -75,10 +79,34 @@ impl StateHub {
     }
 
     pub async fn update_settings(&self, next: DockSettings) -> Result<DockSettings, String> {
-        save_settings(&next)?;
+        let cleaned = next.sanitized();
+        save_settings(&cleaned)?;
         let mut guard = self.inner.lock().await;
-        guard.settings = next.clone();
-        Ok(next)
+        guard.settings = cleaned.clone();
+        Ok(cleaned)
+    }
+
+    pub async fn mutate_settings<F>(&self, persist: bool, f: F) -> DockSettings
+    where
+        F: FnOnce(&mut DockSettings),
+    {
+        let cleaned = {
+            let mut guard = self.inner.lock().await;
+            f(&mut guard.settings);
+            let next = guard.settings.clone().sanitized();
+            guard.settings = next.clone();
+            next
+        };
+        if persist {
+            let _ = save_settings(&cleaned);
+        }
+        cleaned
+    }
+
+    pub async fn flush_settings(&self) -> DockSettings {
+        let snapshot = self.inner.lock().await.settings.clone();
+        let _ = save_settings(&snapshot);
+        snapshot
     }
 
     pub async fn get_cached_snapshot(&self) -> Option<DockSnapshot> {
@@ -114,6 +142,42 @@ impl StateHub {
             }
         }
         self.refresh(app).await
+    }
+
+    pub async fn toggle_session_pin(&self, uid: &str, app: &AppHandle) -> Result<DockSnapshot, String> {
+        let now = now_ms();
+        let store_copy = {
+            let mut guard = self.inner.lock().await;
+            guard.session_meta.toggle_pin(uid, now);
+            guard.session_meta.clone()
+        };
+        save_session_meta(&store_copy)?;
+        Ok(self.refresh(app).await)
+    }
+
+    pub async fn set_session_tags(
+        &self,
+        uid: &str,
+        tags: Vec<String>,
+        app: &AppHandle,
+    ) -> Result<DockSnapshot, String> {
+        let store_copy = {
+            let mut guard = self.inner.lock().await;
+            guard.session_meta.set_tags(uid, tags);
+            guard.session_meta.clone()
+        };
+        save_session_meta(&store_copy)?;
+        Ok(self.refresh(app).await)
+    }
+
+    pub async fn delete_global_tag(&self, tag: &str, app: &AppHandle) -> Result<DockSnapshot, String> {
+        let store_copy = {
+            let mut guard = self.inner.lock().await;
+            guard.session_meta.delete_tag(tag);
+            guard.session_meta.clone()
+        };
+        save_session_meta(&store_copy)?;
+        Ok(self.refresh(app).await)
     }
 
     pub async fn jump(&self, agent: AgentKind, session_id: &str, app: &AppHandle) -> JumpOutcome {
@@ -154,12 +218,21 @@ impl StateHub {
     }
 
     pub async fn refresh(&self, app: &AppHandle) -> DockSnapshot {
+        let (retained_agy_ids, retained_dsh_ids, meta_snapshot) = {
+            let guard = self.inner.lock().await;
+            (
+                guard.session_meta.retained_ids_for("antigravity:"),
+                guard.session_meta.retained_ids_for("dsh:"),
+                guard.session_meta.clone(),
+            )
+        };
+
         // Collect Antigravity snapshot on blocking pool (SQLite + file tail)
         let agy_adapter = Arc::clone(&self.antigravity);
-        let agy_items = tokio::task::spawn_blocking(move || agy_adapter.snapshot())
+        let agy_items = tokio::task::spawn_blocking(move || agy_adapter.snapshot(&retained_agy_ids))
             .await
             .unwrap_or_default();
-        let dsh_items = self.dsh.snapshot().await;
+        let dsh_items = self.dsh.snapshot(&retained_dsh_ids).await;
         let (dsh_running, dsh_connected, dsh_clients, dsh_last_ts) =
             self.dsh.diagnostics_info().await;
 
@@ -167,13 +240,18 @@ impl StateHub {
         sessions.extend(agy_items);
         sessions.extend(dsh_items);
 
-        // Sort top-level + children deterministically by state priority then updated_at desc
-        sessions.sort_by(|a, b| {
-            a.state
-                .priority_rank()
-                .cmp(&b.state.priority_rank())
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
+        // Hydrate per-session pinned & tags metadata on root sessions
+        for s in &mut sessions {
+            if s.parent_id.is_none() {
+                if let Some(entry) = meta_snapshot.get(&s.uid) {
+                    s.pinned = entry.pinned;
+                    s.tags = entry.tags.clone();
+                }
+            }
+        }
+
+        sort_sessions(&mut sessions);
+        let all_tags = meta_snapshot.all_tags();
 
         let counts = compute_counts(&sessions);
         let diagnostics = BridgeDiagnostics {
@@ -301,6 +379,7 @@ impl StateHub {
             diagnostics,
             generated_at: now,
             last_alert,
+            all_tags,
         };
 
         {
@@ -311,6 +390,15 @@ impl StateHub {
         let _ = app.emit("dock:snapshot", &snapshot);
         snapshot
     }
+}
+
+pub fn sort_sessions(sessions: &mut [SessionItem]) {
+    sessions.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| a.state.priority_rank().cmp(&b.state.priority_rank()))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
 }
 
 pub fn compute_counts(sessions: &[SessionItem]) -> StateCounts {
@@ -531,7 +619,23 @@ mod tests {
             step_count: None,
             subagent_count: 0,
             active_subagent_count: 0,
+            pinned: false,
+            tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pinned_sessions_sort_first_with_state_priority_inside_group() {
+        let mut pinned_idle = sample_item("pinned-idle", SessionState::Idle, None);
+        pinned_idle.pinned = true;
+        let mut pinned_attn = sample_item("pinned-attn", SessionState::Attention, None);
+        pinned_attn.pinned = true;
+        let unpinned_run = sample_item("unpinned-run", SessionState::Running, None);
+
+        let mut items = vec![unpinned_run, pinned_idle, pinned_attn];
+        sort_sessions(&mut items);
+        let ids: Vec<&str> = items.iter().map(|i| i.uid.as_str()).collect();
+        assert_eq!(ids, vec!["pinned-attn", "pinned-idle", "unpinned-run"]);
     }
 
     #[test]

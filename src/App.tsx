@@ -9,23 +9,48 @@ import {
   FolderOpen,
   Minimize2,
   Pin,
+  PinOff,
   Play,
   RefreshCw,
   Search,
   Settings,
+  Tag,
   Terminal,
   X,
 } from 'lucide-react';
 import { CapsuleView } from './components/CapsuleView';
 import { SessionRow } from './components/SessionRow';
 import { SettingsView } from './components/SettingsView';
-import type {
-  AgentKind,
-  DockSettings,
-  DockSnapshot,
-  JumpOutcome,
-  SessionItem,
+import { TagEditorModal } from './components/TagEditorModal';
+import {
+  tagColorIndex,
+  type AgentKind,
+  type DockSettings,
+  type DockSnapshot,
+  type JumpOutcome,
+  type SessionItem,
 } from './types';
+
+type ResizeDirection =
+  | 'East'
+  | 'North'
+  | 'NorthEast'
+  | 'NorthWest'
+  | 'South'
+  | 'SouthEast'
+  | 'SouthWest'
+  | 'West';
+
+const RESIZE_HANDLES: Array<{ dir: ResizeDirection; cls: string }> = [
+  { dir: 'North', cls: 'resize-n' },
+  { dir: 'South', cls: 'resize-s' },
+  { dir: 'East', cls: 'resize-e' },
+  { dir: 'West', cls: 'resize-w' },
+  { dir: 'NorthWest', cls: 'resize-nw' },
+  { dir: 'NorthEast', cls: 'resize-ne' },
+  { dir: 'SouthWest', cls: 'resize-sw' },
+  { dir: 'SouthEast', cls: 'resize-se' },
+];
 
 const DEFAULT_SETTINGS: DockSettings = {
   theme: 'dark',
@@ -36,6 +61,11 @@ const DEFAULT_SETTINGS: DockSettings = {
   pinnedExpanded: false,
   alwaysOnTop: true,
   windowMode: 'panel',
+  windowOpacity: 0.95,
+  panelWidth: 404,
+  panelHeight: 560,
+  windowX: null,
+  windowY: null,
 };
 
 export function App() {
@@ -45,6 +75,9 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [filterView, setFilterView] = useState<'active' | 'all'>('active');
   const [agentFilter, setAgentFilter] = useState<'all' | 'antigravity' | 'dsh'>('all');
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [tagEditorUid, setTagEditorUid] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [expandedParents, setExpandedParents] = useState<Map<string, boolean>>(() => new Map());
   const [toast, setToast] = useState<{ text: string; warn?: boolean; launchAgent?: AgentKind } | null>(null);
@@ -76,6 +109,13 @@ export function App() {
     return () => mq.removeEventListener('change', applyTheme);
   }, [settings.theme]);
 
+  // Apply window opacity CSS variable smoothly for both panel & capsule
+  useEffect(() => {
+    const raw = typeof settings.windowOpacity === 'number' ? settings.windowOpacity : 0.95;
+    const clamped = Math.min(1, Math.max(0.3, raw));
+    document.documentElement.style.setProperty('--dock-opacity', String(clamped));
+  }, [settings.windowOpacity]);
+
   // Initial load & live event subscriptions
   useEffect(() => {
     let alive = true;
@@ -102,6 +142,11 @@ export function App() {
       setMode(ev.payload === 'capsule' ? 'capsule' : 'panel');
       if (ev.payload === 'capsule') setShowSettings(false);
     });
+    const unlistenSettings = listen<DockSettings>('dock:settings-changed', (ev) => {
+      if (!alive) return;
+      setSettings(ev.payload);
+      setMode(ev.payload.windowMode === 'capsule' ? 'capsule' : 'panel');
+    });
 
     const closeCtx = () => setCtxMenu(null);
     window.addEventListener('click', closeCtx);
@@ -110,6 +155,7 @@ export function App() {
       alive = false;
       unlistenSnap.then((u) => u());
       unlistenMode.then((u) => u());
+      unlistenSettings.then((u) => u());
       window.removeEventListener('click', closeCtx);
     };
   }, []);
@@ -117,6 +163,40 @@ export function App() {
   const handleStartDrag = () => {
     getCurrentWindow().startDragging().catch(() => {});
   };
+
+  const handleStartResize = (direction: ResizeDirection) => (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    getCurrentWindow().startResizeDragging(direction).catch(() => {});
+  };
+
+  const handlePreviewOpacity = useCallback((opacity: number) => {
+    const clamped = Math.min(1, Math.max(0.3, Math.round(opacity * 100) / 100));
+    setSettings((prev) => ({ ...prev, windowOpacity: clamped }));
+  }, []);
+
+  const handleResetGeometry = useCallback(
+    async (resetSize: boolean, resetPosition: boolean) => {
+      try {
+        const updated = await invoke<DockSettings>('reset_window_geometry', {
+          resetSize,
+          resetPosition,
+        });
+        setSettings(updated);
+        if (resetSize && resetPosition) {
+          showToast('已恢复默认窗口大小与位置');
+        } else if (resetSize) {
+          showToast(`已恢复默认尺寸（${Math.round(updated.panelWidth)} × ${Math.round(updated.panelHeight)}）`);
+        } else if (resetPosition) {
+          showToast('已恢复窗口到主屏右上角');
+        }
+      } catch (err) {
+        showToast(`重置窗口失败：${String(err)}`, true);
+      }
+    },
+    [showToast],
+  );
 
   const switchHudMode = useCallback(async (nextMode: 'capsule' | 'panel', pinned?: boolean) => {
     setMode(nextMode);
@@ -189,6 +269,53 @@ export function App() {
     setSnapshot(snap);
   };
 
+  const handleTogglePin = useCallback(
+    async (item: SessionItem) => {
+      try {
+        const snap = await invoke<DockSnapshot>('toggle_session_pin', { uid: item.uid });
+        setSnapshot(snap);
+        showToast(item.pinned ? `已取消置顶：${item.title}` : `已置顶常驻：${item.title}`);
+      } catch (err) {
+        showToast(`更新置顶状态失败：${String(err)}`, true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleSaveTags = useCallback(
+    async (uid: string, tags: string[]) => {
+      try {
+        const snap = await invoke<DockSnapshot>('set_session_tags', { uid, tags });
+        setSnapshot(snap);
+      } catch (err) {
+        showToast(`保存标签失败：${String(err)}`, true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteGlobalTag = useCallback(
+    async (tag: string) => {
+      try {
+        const snap = await invoke<DockSnapshot>('delete_global_tag', { tag });
+        setSnapshot(snap);
+        setSelectedTag((prev) =>
+          prev && prev.toLowerCase() === tag.toLowerCase() ? null : prev,
+        );
+        showToast(`已删除全局标签 #${tag}`);
+      } catch (err) {
+        showToast(`删除标签失败：${String(err)}`, true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleClickTag = useCallback((tag: string) => {
+    setSelectedTag((prev) =>
+      prev && prev.toLowerCase() === tag.toLowerCase() ? null : tag,
+    );
+  }, []);
+
   const handleOpenDir = async (item: SessionItem) => {
     try {
       await invoke('open_workspace_dir', { path: item.workspace });
@@ -219,10 +346,42 @@ export function App() {
     invoke('hide_to_tray').catch(() => {});
   };
 
+  // Aggregate pinned count & tag counts for filter bar (scoped by agentFilter)
+  const { pinnedCount, tagEntries } = useMemo(() => {
+    const all = snapshot?.sessions ?? [];
+    let pins = 0;
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const s of all) {
+      if (s.parentId) continue;
+      if (agentFilter !== 'all' && s.agent !== agentFilter) continue;
+      if (s.pinned) pins += 1;
+      for (const t of s.tags ?? []) {
+        const key = t.toLowerCase();
+        const prev = counts.get(key);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          counts.set(key, { label: t, count: 1 });
+        }
+      }
+    }
+    const entries = Array.from(counts.values()).sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'),
+    );
+    return { pinnedCount: pins, tagEntries: entries };
+  }, [snapshot, agentFilter]);
+
+  const tagEditorItem = useMemo(() => {
+    if (!tagEditorUid) return null;
+    return (snapshot?.sessions ?? []).find((s) => s.uid === tagEditorUid) ?? null;
+  }, [snapshot, tagEditorUid]);
+
   // Build hierarchical root + children display list
   const displayedTree = useMemo(() => {
     const all = snapshot?.sessions ?? [];
     const q = query.trim().toLowerCase();
+    const qTag = q.startsWith('#') ? q.slice(1) : q;
+    const tagFilterKey = selectedTag ? selectedTag.toLowerCase() : null;
 
     const childrenByParent = new Map<string, SessionItem[]>();
     const roots: SessionItem[] = [];
@@ -240,6 +399,14 @@ export function App() {
 
     const result: Array<{ root: SessionItem; children: SessionItem[] }> = [];
     for (const root of roots) {
+      if (pinnedOnly && !root.pinned) continue;
+      if (
+        tagFilterKey &&
+        !(root.tags ?? []).some((t) => t.toLowerCase() === tagFilterKey)
+      ) {
+        continue;
+      }
+
       const kids = childrenByParent.get(root.uid) ?? [];
       const activeKids = kids.filter((k) => k.state !== 'idle');
 
@@ -247,23 +414,27 @@ export function App() {
         const matchesSelf =
           root.title.toLowerCase().includes(q) ||
           root.projectName.toLowerCase().includes(q) ||
-          root.sessionId.toLowerCase().includes(q);
+          root.sessionId.toLowerCase().includes(q) ||
+          (qTag.length > 0 &&
+            (root.tags ?? []).some((t) => t.toLowerCase().includes(qTag)));
         const matchedKids = kids.filter((k) => k.title.toLowerCase().includes(q));
         if (!matchesSelf && matchedKids.length === 0) continue;
         result.push({ root, children: matchesSelf ? kids : matchedKids });
         continue;
       }
 
-      if (filterView === 'active') {
-        const rootActive = root.state !== 'idle';
-        if (!rootActive && activeKids.length === 0) continue;
+      // When user explicitly filters by pinnedOnly or a specific tag, show all matching sessions
+      // even if currently idle. Otherwise in 'active' view, keep active + pinned resident sessions.
+      if (filterView === 'active' && !pinnedOnly && !tagFilterKey) {
+        const rootActiveOrPinned = root.pinned || root.state !== 'idle';
+        if (!rootActiveOrPinned && activeKids.length === 0) continue;
         result.push({ root, children: activeKids });
       } else {
         result.push({ root, children: kids });
       }
     }
     return result;
-  }, [snapshot, filterView, agentFilter, query]);
+  }, [snapshot, filterView, agentFilter, selectedTag, pinnedOnly, query]);
 
   if (mode === 'capsule') {
     return (
@@ -282,6 +453,14 @@ export function App() {
 
   return (
     <div className="panel-shell">
+      {RESIZE_HANDLES.map(({ dir, cls }) => (
+        <div
+          key={dir}
+          className={`resize-handle ${cls}`}
+          onMouseDown={handleStartResize(dir)}
+          aria-hidden="true"
+        />
+      ))}
       <div className="panel-card">
         {/* Header */}
         <div
@@ -385,6 +564,8 @@ export function App() {
             settings={settings}
             diagnostics={diag}
             onSave={handleSaveSettings}
+            onPreviewOpacity={handlePreviewOpacity}
+            onResetGeometry={handleResetGeometry}
             onLaunchDsh={() => handleLaunchApp('dsh')}
             onNotify={(m) => showToast(m)}
           />
@@ -417,6 +598,8 @@ export function App() {
                       stepCount: null,
                       subagentCount: 0,
                       activeSubagentCount: 0,
+                      pinned: false,
+                      tags: [],
                     })
                   }
                 >
@@ -482,7 +665,7 @@ export function App() {
                   className="search-input"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="筛选标题、项目名或会话 ID..."
+                  placeholder="筛选标题、项目名、标签或会话 ID..."
                 />
                 {query && (
                   <button
@@ -494,6 +677,54 @@ export function App() {
                   </button>
                 )}
               </div>
+
+              {(pinnedCount > 0 || tagEntries.length > 0 || pinnedOnly || selectedTag) && (
+                <div className="tag-filter-bar">
+                  {(pinnedCount > 0 || pinnedOnly) && (
+                    <button
+                      type="button"
+                      className={`filter-pill pin-pill${pinnedOnly ? ' active' : ''}`}
+                      onClick={() => setPinnedOnly((v) => !v)}
+                      title="仅查看已置顶常驻的会话"
+                    >
+                      <Pin size={10} />
+                      <span>置顶</span>
+                      <span className="pill-count">{pinnedCount}</span>
+                    </button>
+                  )}
+                  {tagEntries.map((entry) => {
+                    const isActive =
+                      selectedTag !== null &&
+                      selectedTag.toLowerCase() === entry.label.toLowerCase();
+                    return (
+                      <button
+                        key={entry.label}
+                        type="button"
+                        className={`filter-pill tag-c-${tagColorIndex(entry.label)}${
+                          isActive ? ' active' : ''
+                        }`}
+                        onClick={() => handleClickTag(entry.label)}
+                        title={isActive ? '点击取消标签筛选' : `筛选标签 #${entry.label}`}
+                      >
+                        <span>#{entry.label}</span>
+                        <span className="pill-count">{entry.count}</span>
+                      </button>
+                    );
+                  })}
+                  {(pinnedOnly || selectedTag) && (
+                    <button
+                      type="button"
+                      className="filter-clear-btn"
+                      onClick={() => {
+                        setPinnedOnly(false);
+                        setSelectedTag(null);
+                      }}
+                    >
+                      清除筛选
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Session List */}
@@ -501,13 +732,25 @@ export function App() {
               {displayedTree.length === 0 ? (
                 <div className="empty-state">
                   <span>
-                    {query
-                      ? '没有匹配的会话'
+                    {query || selectedTag || pinnedOnly
+                      ? '没有符合筛选条件的会话'
                       : filterView === 'active'
-                        ? '当前没有活跃中的 Agent 会话'
+                        ? '当前没有活跃或置顶的 Agent 会话'
                         : '暂无可读取的会话记录'}
                   </span>
-                  {filterView === 'active' && !query && (
+                  {(selectedTag || pinnedOnly) && (
+                    <button
+                      type="button"
+                      className="empty-link"
+                      onClick={() => {
+                        setPinnedOnly(false);
+                        setSelectedTag(null);
+                      }}
+                    >
+                      清除标签/置顶筛选
+                    </button>
+                  )}
+                  {filterView === 'active' && !query && !selectedTag && !pinnedOnly && (
                     <button
                       type="button"
                       className="empty-link"
@@ -538,6 +781,9 @@ export function App() {
                           })
                         }
                         onJump={handleJump}
+                        onTogglePin={handleTogglePin}
+                        onEditTags={(it) => setTagEditorUid(it.uid)}
+                        onClickTag={handleClickTag}
                         onMarkRead={handleMarkRead}
                         onOpenDir={handleOpenDir}
                         onCopyId={handleCopyId}
@@ -546,8 +792,8 @@ export function App() {
                         onContextMenu={(e, it) => {
                           e.preventDefault();
                           setCtxMenu({
-                            x: Math.min(e.clientX, window.innerWidth - 170),
-                            y: Math.min(e.clientY, window.innerHeight - 150),
+                            x: Math.min(e.clientX, window.innerWidth - 176),
+                            y: Math.min(e.clientY, window.innerHeight - 210),
                             item: it,
                           });
                         }}
@@ -559,6 +805,9 @@ export function App() {
                             item={kid}
                             isChild
                             onJump={handleJump}
+                            onTogglePin={handleTogglePin}
+                            onEditTags={(it) => setTagEditorUid(it.uid)}
+                            onClickTag={handleClickTag}
                             onMarkRead={handleMarkRead}
                             onOpenDir={handleOpenDir}
                             onCopyId={handleCopyId}
@@ -567,8 +816,8 @@ export function App() {
                             onContextMenu={(e, it) => {
                               e.preventDefault();
                               setCtxMenu({
-                                x: Math.min(e.clientX, window.innerWidth - 170),
-                                y: Math.min(e.clientY, window.innerHeight - 150),
+                                x: Math.min(e.clientX, window.innerWidth - 176),
+                                y: Math.min(e.clientY, window.innerHeight - 210),
                                 item: it,
                               });
                             }}
@@ -589,6 +838,31 @@ export function App() {
             style={{ left: ctxMenu.x, top: ctxMenu.y }}
             onClick={(e) => e.stopPropagation()}
           >
+            {!ctxMenu.item.parentId && (
+              <>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    void handleTogglePin(ctxMenu.item);
+                    setCtxMenu(null);
+                  }}
+                >
+                  {ctxMenu.item.pinned ? <PinOff size={12} /> : <Pin size={12} />}{' '}
+                  {ctxMenu.item.pinned ? '取消置顶常驻' : '置顶 / 常驻收藏'}
+                </button>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    setTagEditorUid(ctxMenu.item.uid);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Tag size={12} /> 管理标签…
+                </button>
+              </>
+            )}
             {!ctxMenu.item.appRunning && (
               <button
                 type="button"
@@ -648,6 +922,17 @@ export function App() {
               <Copy size={12} /> 复制会话 ID
             </button>
           </div>
+        )}
+
+        {/* Tag Editor Modal */}
+        {tagEditorItem && (
+          <TagEditorModal
+            item={tagEditorItem}
+            allTags={snapshot?.allTags ?? []}
+            onSaveTags={handleSaveTags}
+            onDeleteGlobalTag={handleDeleteGlobalTag}
+            onClose={() => setTagEditorUid(null)}
+          />
         )}
 
         {/* Footer */}
@@ -716,6 +1001,12 @@ export function App() {
             </div>
             <span>{settings.globalHotkey || '热键未设'}</span>
           </div>
+          <div
+            className="resize-corner-grip"
+            title="拖拽调整窗口大小"
+            onMouseDown={handleStartResize('SouthEast')}
+            aria-hidden="true"
+          />
         </div>
       </div>
     </div>
