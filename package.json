@@ -1,6 +1,6 @@
 {
   "name": "agents-dock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Cross-agent session hub and one-click switcher HUD for coding agents (Antigravity, DeepSeek Harness, and terminal agents).",
   "type": "module",
