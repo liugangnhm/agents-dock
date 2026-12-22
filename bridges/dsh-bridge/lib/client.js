@@ -97,7 +97,7 @@ window.__ModuleLoader__.load({
 
 		return {
 			name: "agents-dock-bridge",
-			inject: ["slots"],
+			inject: ["slots", "sessions", "uiWorkspace", "uiSession", "uiSession.sessionStatus"],
 			_test: { buildSnapshotSessions, deriveState, hostRouteUrl },
 			apply(ctx) {
 				const safeGet = (key) => {
@@ -108,13 +108,47 @@ window.__ModuleLoader__.load({
 					}
 				};
 
+				const getSessionStatusService = () => {
+					try {
+						const direct = safeGet("uiSession.sessionStatus");
+						if (direct) return direct;
+						const uiSessionSvc = safeGet("uiSession");
+						if (uiSessionSvc && uiSessionSvc.sessionStatus) {
+							return uiSessionSvc.sessionStatus;
+						}
+					} catch {}
+					return null;
+				};
+
+				const readSessionsList = () => {
+					try {
+						const sessionsSvc = safeGet("sessions");
+						if (sessionsSvc && sessionsSvc.list && typeof sessionsSvc.list.getSnapshot === "function") {
+							return sessionsSvc.list.getSnapshot() || null;
+						}
+					} catch {}
+					return null;
+				};
+
+				const readStatusMap = () => {
+					try {
+						const statusSvc = getSessionStatusService();
+						if (statusSvc && typeof statusSvc.getSnapshot === "function") {
+							return statusSvc.getSnapshot() || null;
+						}
+					} catch {}
+					return null;
+				};
+
 				let fallbackList = null;
 				let fallbackStatus = null;
 				const localDone = new Map();
 				const runningHoldUntil = new Map();
 				const previousRunning = new Map();
+				const unsubscribes = [];
 				let lastSig = "";
 				let lastSentAt = 0;
+				let lastPushError = "";
 				let disposed = false;
 				let pollController = null;
 
@@ -149,43 +183,54 @@ window.__ModuleLoader__.load({
 					hasSlots: !!(ctx && ctx.slots),
 					hasUiWorkspace: !!safeGet("uiWorkspace"),
 					hasSessions: !!safeGet("sessions"),
+					hasUiSession: !!safeGet("uiSession"),
+					hasSessionStatus: !!getSessionStatusService(),
 					baseURI: typeof document !== "undefined" ? String(document.baseURI || "") : "",
 				});
 
 				function pushSnapshot(force) {
 					if (disposed) return;
-					const sessionsSvc = safeGet("sessions");
-					const uiSessionSvc = safeGet("uiSession");
-					const list = (sessionsSvc && sessionsSvc.list ? sessionsSvc.list.getSnapshot() : null) || fallbackList;
-					const statusMap =
-						(uiSessionSvc && uiSessionSvc.sessionStatus ? uiSessionSvc.sessionStatus.getSnapshot() : null) ||
-						fallbackStatus;
-					if (!list || !list.byId) return;
+					try {
+						const list = readSessionsList() || fallbackList;
+						const statusMap = readStatusMap() || fallbackStatus;
+						if (!list || !list.byId) return;
 
-					const now = Date.now();
-					for (const id of Object.keys(list.byId)) {
-						const summary = list.byId[id];
-						if (!summary) continue;
-						const running = summary.running === true;
-						const prev = previousRunning.get(id);
-						previousRunning.set(id, running);
-						if (prev === true && running === false) {
-							localDone.set(id, now + DONE_WINDOW_MS);
+						const now = Date.now();
+						for (const id of Object.keys(list.byId)) {
+							const summary = list.byId[id];
+							if (!summary) continue;
+							const running = summary.running === true;
+							const prev = previousRunning.get(id);
+							previousRunning.set(id, running);
+							if (prev === true && running === false) {
+								localDone.set(id, now + DONE_WINDOW_MS);
+							}
+						}
+
+						const projected = buildSnapshotSessions(list, statusMap, localDone, runningHoldUntil);
+						if (list.phase === "pending" && projected.length === 0) return;
+
+						const activeSessionId = getActiveSessionId();
+						const sig = snapshotSignature(projected, activeSessionId);
+						if (!force && sig === lastSig && now - lastSentAt < KEEPALIVE_MS) return;
+
+						lastSig = sig;
+						lastSentAt = now;
+						postJson("agents-dock-bridge/api/snapshot", {
+							generatedAt: now,
+							activeSessionId,
+							sessions: projected,
+						});
+					} catch (err) {
+						const msg = String((err && err.message) || err);
+						if (msg !== lastPushError) {
+							lastPushError = msg;
+							postJson("agents-dock-bridge/api/diag", {
+								stage: "push-error",
+								error: msg,
+							});
 						}
 					}
-
-					const projected = buildSnapshotSessions(list, statusMap, localDone, runningHoldUntil);
-					const activeSessionId = getActiveSessionId();
-					const sig = snapshotSignature(projected, activeSessionId);
-					if (!force && sig === lastSig && now - lastSentAt < KEEPALIVE_MS) return;
-
-					lastSig = sig;
-					lastSentAt = now;
-					postJson("agents-dock-bridge/api/snapshot", {
-						generatedAt: now,
-						activeSessionId,
-						sessions: projected,
-					});
 				}
 
 				function handleOpenSession(sessionId, requestId) {
@@ -266,6 +311,8 @@ window.__ModuleLoader__.load({
 									hasUseSessions: typeof props.useSessions === "function",
 									hasUseSessionStatus: typeof props.useSessionStatus === "function",
 									sessionIdsCount: sessionsView && Array.isArray(sessionsView.ids) ? sessionsView.ids.length : -1,
+									hasById: !!(sessionsView && sessionsView.byId),
+									byIdCount: sessionsView && sessionsView.byId ? Object.keys(sessionsView.byId).length : -1,
 								});
 							}
 							if (sessionsView) fallbackList = sessionsView;
@@ -276,6 +323,19 @@ window.__ModuleLoader__.load({
 						return null;
 					};
 				}
+
+				try {
+					const sessionsSvc = safeGet("sessions");
+					if (sessionsSvc && sessionsSvc.list && typeof sessionsSvc.list.subscribe === "function") {
+						unsubscribes.push(sessionsSvc.list.subscribe(() => pushSnapshot(false)));
+					}
+				} catch {}
+				try {
+					const statusSvc = getSessionStatusService();
+					if (statusSvc && typeof statusSvc.subscribe === "function") {
+						unsubscribes.push(statusSvc.subscribe(() => pushSnapshot(false)));
+					}
+				} catch {}
 
 				ctx.slots.inject("shell.overlay", () =>
 					ctx.slots.register(
@@ -298,12 +358,19 @@ window.__ModuleLoader__.load({
 					),
 				);
 
+				pushSnapshot(false);
 				startCommandPollLoop();
 				const keepalive = setInterval(() => pushSnapshot(true), KEEPALIVE_MS);
 
 				ctx.effect(
 					() => () => {
 						disposed = true;
+						for (const unsubscribe of unsubscribes) {
+							try {
+								unsubscribe();
+							} catch {}
+						}
+						unsubscribes.length = 0;
 						clearInterval(keepalive);
 						if (pollController) {
 							try {

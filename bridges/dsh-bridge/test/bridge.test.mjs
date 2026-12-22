@@ -268,6 +268,300 @@ async function runTests() {
     mockDock.server.close();
     fs.rmSync(tmpDockDir, { recursive: true, force: true });
   }
+
+  // 3. Manifest & client inject contract check for DSH 0.3.0-rc.4
+  const pkgJson = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.notEqual(pkgJson.dsh?.client?.immediately, true, 'dsh.client.immediately must not be true');
+  const requiredClientPkgs = [
+    '@deepseek-ai/dsh-api-session-controller',
+    '@deepseek-ai/dsh-client-ui-renderer',
+    '@deepseek-ai/dsh-client-ui-session',
+    '@deepseek-ai/dsh-client-ui-session-status',
+    '@deepseek-ai/dsh-client-ui-slots',
+    '@deepseek-ai/dsh-client-ui-workspace',
+  ];
+  for (const pkgName of requiredClientPkgs) {
+    assert.ok(
+      Array.isArray(pkgJson.dsh?.client?.inject) && pkgJson.dsh.client.inject.includes(pkgName),
+      `package.json dsh.client.inject must include ${pkgName}`,
+    );
+  }
+  for (const svcName of ['slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiSession.sessionStatus']) {
+    assert.ok(
+      Array.isArray(loadedModule.inject) && loadedModule.inject.includes(svcName),
+      `client.js inject must include ${svcName}`,
+    );
+  }
+  console.log('[PASS] Manifest & client.js inject contract match DSH 0.3.0-rc.4');
+
+  // 4. apply(ctx) end-to-end subscription, pending-skip, and openSession ack test
+  {
+    let mod = null;
+    const requests = [];
+    const openedSessions = [];
+    const listListeners = new Set();
+    const statusListeners = new Set();
+    const cleanups = [];
+    let currentList = { ids: [], byId: {}, phase: 'pending' };
+    let currentStatus = new Map();
+    let pollDelivered = false;
+    let resolvePollAck = null;
+    const pollAckPromise = new Promise((r) => {
+      resolvePollAck = r;
+    });
+
+    const vmSandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(def) {
+            mod = def.factory((modName) => {
+              if (modName === 'react') {
+                return {
+                  useEffect(fn) {
+                    fn();
+                  },
+                };
+              }
+              throw new Error(`unexpected require: ${modName}`);
+            });
+          },
+        },
+        location: { href: 'dsh-app://app/' },
+        focus: () => {},
+      },
+      document: { baseURI: 'dsh-app://app/' },
+      fetch: async (url, init = {}) => {
+        const parsedBody = init.body ? JSON.parse(init.body) : null;
+        requests.push({ url, body: parsedBody });
+        if (url.endsWith('/api/poll')) {
+          if (!pollDelivered) {
+            pollDelivered = true;
+            return {
+              ok: true,
+              json: async () => ({
+                ok: true,
+                commands: [{ type: 'openSession', sessionId: 's-attn', requestId: 'req-1' }],
+              }),
+            };
+          }
+          return new Promise((_resolve, reject) => {
+            if (init.signal) {
+              init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            }
+          });
+        }
+        if (url.endsWith('/api/ack')) {
+          resolvePollAck(parsedBody);
+        }
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+      URL,
+      AbortController,
+      setInterval,
+      clearInterval,
+      setTimeout,
+      clearTimeout,
+      console,
+      Date,
+      Map,
+      Set,
+    };
+    vm.runInNewContext(clientCode, vmSandbox);
+
+    const sessionsSvc = {
+      list: {
+        getSnapshot: () => currentList,
+        subscribe: (fn) => {
+          listListeners.add(fn);
+          return () => listListeners.delete(fn);
+        },
+      },
+    };
+    const statusSvc = {
+      getSnapshot: () => currentStatus,
+      subscribe: (fn) => {
+        statusListeners.add(fn);
+        return () => statusListeners.delete(fn);
+      },
+    };
+    const uiSessionSvc = { sessionStatus: statusSvc };
+    const uiWorkspaceSvc = {
+      getActiveSessionId: () => 's-attn',
+      openSession: (id) => openedSessions.push(id),
+    };
+    const services = {
+      sessions: sessionsSvc,
+      uiSession: uiSessionSvc,
+      'uiSession.sessionStatus': statusSvc,
+      uiWorkspace: uiWorkspaceSvc,
+    };
+    const ctx = {
+      slots: {
+        inject: (_name, cb) => cb(),
+        register: () => () => {},
+      },
+      get: (k) => services[k] || null,
+      effect: (fn) => {
+        const dispose = fn();
+        if (typeof dispose === 'function') cleanups.push(dispose);
+      },
+    };
+
+    try {
+      mod.apply(ctx);
+
+      const applyDiag = requests.find((r) => r.url.endsWith('/api/diag') && r.body?.stage === 'apply');
+      assert.ok(applyDiag, 'apply diag should be posted');
+      assert.equal(applyDiag.body.hasSessions, true);
+      assert.equal(applyDiag.body.hasUiWorkspace, true);
+      assert.equal(applyDiag.body.hasUiSession, true);
+      assert.equal(applyDiag.body.hasSessionStatus, true);
+
+      // Pending empty catalog must not send a premature empty snapshot
+      assert.equal(
+        requests.filter((r) => r.url.endsWith('/api/snapshot')).length,
+        0,
+        'phase=pending empty list should skip premature empty snapshot',
+      );
+
+      // Transition to ready and notify subscribers
+      currentList = {
+        ids: ['s-attn'],
+        byId: {
+          's-attn': { id: 's-attn', displayTitle: 'Active Ticket', cwd: 'D:\\repo', running: true, updatedAt: 500 },
+        },
+        phase: 'ready',
+      };
+      currentStatus = new Map([['s-attn', { pendingInteraction: true, running: false }]]);
+      for (const fn of [...listListeners]) fn();
+
+      const snapReqs = requests.filter((r) => r.url.endsWith('/api/snapshot'));
+      assert.ok(snapReqs.length >= 1, 'ready transition should immediately emit snapshot');
+      assert.equal(snapReqs[0].body.activeSessionId, 's-attn');
+      assert.equal(snapReqs[0].body.sessions.length, 1);
+      assert.equal(snapReqs[0].body.sessions[0].state, 'attention');
+
+      // Verify /poll openSession -> uiWorkspace.openSession -> /ack
+      const ackPayload = await Promise.race([
+        pollAckPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ack timeout')), 2000)),
+      ]);
+      assert.deepEqual(openedSessions, ['s-attn']);
+      assert.equal(ackPayload.requestId, 'req-1');
+      assert.equal(ackPayload.ok, true);
+      console.log('[PASS] Client apply(ctx): diag flags, pending-skip, live subscription snapshot, openSession ack');
+    } finally {
+      for (const dispose of cleanups) dispose();
+    }
+  }
+
+  // 5. Defensive Cordis Proxy rejection test (hook fallback must keep posting snapshots)
+  {
+    let mod = null;
+    const requests = [];
+    const registered = [];
+    const cleanups = [];
+
+    const vmSandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(def) {
+            mod = def.factory((modName) => {
+              if (modName === 'react') {
+                return {
+                  useEffect(fn) {
+                    fn();
+                  },
+                };
+              }
+              throw new Error(`unexpected require: ${modName}`);
+            });
+          },
+        },
+        location: { href: 'dsh-app://app/' },
+        focus: () => {},
+      },
+      document: { baseURI: 'dsh-app://app/' },
+      fetch: async (url, init = {}) => {
+        const parsedBody = init.body ? JSON.parse(init.body) : null;
+        requests.push({ url, body: parsedBody });
+        if (url.endsWith('/api/poll')) {
+          return new Promise((_resolve, reject) => {
+            if (init.signal) {
+              init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            }
+          });
+        }
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+      URL,
+      AbortController,
+      setInterval,
+      clearInterval,
+      setTimeout,
+      clearTimeout,
+      console,
+      Date,
+      Map,
+      Set,
+    };
+    vm.runInNewContext(clientCode, vmSandbox);
+
+    const throwingUiSessionProxy = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === 'sessionStatus') {
+            throw new Error('cannot get property "sessionStatus" without inject');
+          }
+          return undefined;
+        },
+      },
+    );
+
+    const ctx = {
+      slots: {
+        inject: (_name, cb) => cb(),
+        register: (desc, comp) => {
+          registered.push({ desc, comp });
+          return () => {};
+        },
+      },
+      get: (k) => (k === 'uiSession' ? throwingUiSessionProxy : null),
+      effect: (fn) => {
+        const dispose = fn();
+        if (typeof dispose === 'function') cleanups.push(dispose);
+      },
+    };
+
+    try {
+      assert.doesNotThrow(() => mod.apply(ctx), 'apply(ctx) must survive Cordis proxy rejection');
+      assert.ok(registered.length >= 1, 'silent slot mount should be registered');
+
+      const hookList = {
+        ids: ['s-hook'],
+        byId: {
+          's-hook': { id: 's-hook', displayTitle: 'Fallback Session', cwd: 'D:\\repo', running: true, updatedAt: 900 },
+        },
+        phase: 'ready',
+      };
+      const hookStatus = new Map([['s-hook', { running: true }]]);
+      assert.doesNotThrow(() => {
+        registered[0].comp({
+          useSessions: (sel) => sel(hookList),
+          useSessionStatus: (sel) => sel(hookStatus),
+        });
+      }, 'SilentBridgeMount must survive Cordis proxy rejection');
+
+      const snapReqs = requests.filter((r) => r.url.endsWith('/api/snapshot'));
+      assert.equal(snapReqs.length, 1, 'hook fallback should still emit snapshot');
+      assert.equal(snapReqs[0].body.sessions[0].id, 's-hook');
+      assert.equal(snapReqs[0].body.sessions[0].state, 'running');
+      console.log('[PASS] Client Cordis Proxy rejection resilience: hook fallback still posts snapshot');
+    } finally {
+      for (const dispose of cleanups) dispose();
+    }
+  }
 }
 
 runTests().catch((err) => {
